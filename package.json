@@ -1,0 +1,43 @@
+{
+    "name": "notebooklm-browser-mcp-cli",
+    "version": "0.1.0",
+    "private": true,
+    "type": "module",
+    "description": "Consultas ao NotebookLM pelo Chrome, com biblioteca, CLI e servidor MCP local.",
+    "license": "UNLICENSED",
+    "engines": {
+        "node": ">=22.18.0"
+    },
+    "exports": {
+        ".": {
+            "types": "./dist/index.d.ts",
+            "import": "./dist/index.js"
+        }
+    },
+    "bin": {
+        "nlm-browser": "dist/cli.js",
+        "nlm-browser-mcp": "dist/mcp.js"
+    },
+    "files": [
+        "dist/",
+        "README.md"
+    ],
+    "scripts": {
+        "build": "tsc -p tsconfig.json",
+        "typecheck": "tsc -p tsconfig.test.json",
+        "prepack": "npm run build",
+        "test": "node --test \"test/*.test.ts\"",
+        "test:dom": "node --test test/browser.smoke.ts"
+    },
+    "dependencies": {
+        "playwright": "1.66.0"
+    },
+    "devDependencies": {
+        "@types/node": "22.18.12",
+        "typescript": "5.9.3"
+    },
+    "optionalDependencies": {
+        "@modelcontextprotocol/sdk": "1.32.3",
+        "zod": "4.6.7"
+    }
+}

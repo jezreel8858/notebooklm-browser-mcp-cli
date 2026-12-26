@@ -1,0 +1,28 @@
+name: Browser CLI and MCP
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: ['22.18.0', '24']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - run: node dist/cli.js --help
+      - run: npm pack --dry-run --ignore-scripts
+      - name: DOM sintético no Chrome
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        run: npm run test:dom
