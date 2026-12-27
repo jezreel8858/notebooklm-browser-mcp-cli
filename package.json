@@ -1,10 +1,33 @@
 {
     "name": "notebooklm-browser-mcp-cli",
-    "version": "0.1.0",
-    "private": true,
+    "version": "0.1.1",
     "type": "module",
-    "description": "Consultas ao NotebookLM pelo Chrome, com biblioteca, CLI e servidor MCP local.",
-    "license": "UNLICENSED",
+    "description": "Unofficial NotebookLM browser integration with a Node.js library, CLI and local MCP server powered by Playwright.",
+    "author": "Jezreel Láu",
+    "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/jezreel8858/notebooklm-browser-mcp-cli.git"
+    },
+    "homepage": "https://github.com/jezreel8858/notebooklm-browser-mcp-cli#readme",
+    "bugs": {
+        "url": "https://github.com/jezreel8858/notebooklm-browser-mcp-cli/issues"
+    },
+    "keywords": [
+        "notebooklm",
+        "google-notebooklm",
+        "mcp",
+        "mcp-server",
+        "model-context-protocol",
+        "cli",
+        "playwright",
+        "browser-automation",
+        "ai"
+    ],
+    "publishConfig": {
+        "access": "public",
+        "registry": "https://registry.npmjs.org/"
+    },
     "engines": {
         "node": ">=22.18.0"
     },
@@ -20,12 +43,17 @@
     },
     "files": [
         "dist/",
-        "README.md"
+        "README.md",
+        "LICENSE"
     ],
     "scripts": {
-        "build": "tsc -p tsconfig.json",
+        "build": "node scripts/clean.mjs && tsc -p tsconfig.json",
         "typecheck": "tsc -p tsconfig.test.json",
         "prepack": "npm run build",
+        "test:package": "node scripts/release.mjs test",
+        "release:prepare": "node scripts/release.mjs prepare",
+        "release:verify": "node scripts/release.mjs verify",
+        "release:dry-run": "node scripts/release.mjs dry-run",
         "test": "node --test \"test/*.test.ts\"",
         "test:dom": "node --test test/browser.smoke.ts",
         "test:h16": "npm run build && node --test test/response-length.smoke.mjs",

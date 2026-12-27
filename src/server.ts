@@ -3,6 +3,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { responseLengths } from './contracts.ts';
 import { InvalidInput, run, uuid } from './command.ts';
+import { name, version } from './version.ts';
 
 const common = {
     notebookId: z.string().regex(new RegExp(uuid)).describe('UUID de um notebook autorizado pelo operador.'),
@@ -26,7 +27,7 @@ type Invoke = (
 ) => Promise<Record<string, unknown>>;
 
 export function server(allowed: ReadonlySet<string>, invoke: Invoke = run) {
-    const mcp = new McpServer({ name: 'notebooklm-browser-mcp-cli', version: '0.1.0' });
+    const mcp = new McpServer({ name, version });
     let active: AbortController | undefined;
     mcp.server.onclose = () => active?.abort();
     async function call(cmd: 'check' | 'query', args: unknown, signal: AbortSignal) {

@@ -3,9 +3,11 @@ import { createInterface } from 'node:readline/promises';
 import { BrowserFailure, login } from './index.ts';
 import { isResponseLength } from './contracts.ts';
 import { InvalidInput, run } from './command.ts';
+import { version } from './version.ts';
 
 const usage =
     'nlm-browser login | check <uuid-ou-url> [--continue] | query <uuid-ou-url> [--continue] [--timeout 30..600] [--response-length default|longer|shorter] [--web-search] [--google-drive] < pergunta.txt' +
+    '\nnlm-browser --version | -v' +
     '\nWeb e Google Drive ficam desligados por padrão em cada consulta. Use uma ou ambas as opções para ativar.' +
     '\n--response-length salva o tamanho no notebook (Padrão, Mais longa ou Mais curta). Sem a opção, mantém o atual.' +
     '\nquery exclui o histórico de conversa por padrão. --continue preserva e usa a conversa. check é somente leitura.';
@@ -21,6 +23,10 @@ async function stdin() {
 }
 async function main() {
     const [cmd, id, ...args] = process.argv.slice(2);
+    if ((cmd === '--version' || cmd === '-v') && id === undefined) {
+        console.log(version);
+        return;
+    }
     if (cmd === '--help' || cmd === '-h') {
         console.log(usage);
         return;
