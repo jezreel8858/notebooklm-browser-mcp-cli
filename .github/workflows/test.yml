@@ -36,6 +36,8 @@ jobs:
       - run: npm run build
         if: matrix.node != '22.18.0' || inputs.release
       - run: npm test
+      - name: Elegibilidade, registro e recuperação de releases (simulados)
+        run: node --test test/eligibility.test.mjs test/registry.test.mjs
       - run: node dist/cli.js --help
       - run: npm pack --dry-run --ignore-scripts
         if: matrix.node != '22.18.0' && !inputs.release

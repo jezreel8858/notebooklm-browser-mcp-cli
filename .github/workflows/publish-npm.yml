@@ -1,0 +1,177 @@
+name: npm distribution
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Simular em main ou na tag. Publicação exige a própria tag e exclui o bootstrap.
+        type: choice
+        required: true
+        default: dry-run
+        options: [dry-run, publish]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  OPERATION: ${{ inputs.operation }}
+
+jobs:
+  validate:
+    if: github.repository == 'jezreel8858/notebooklm-browser-mcp-cli' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.gate.outputs.mode }}
+      sha: ${{ steps.gate.outputs.sha }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirmar a origem antes de executar código do checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF" == refs/heads/main ]]
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          test ! -e .npmrc
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - id: gate
+        run: |
+          mode=$(node scripts/eligibility.mjs)
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  quality:
+    needs: validate
+    uses: ./.github/workflows/test.yml
+    with:
+      release: true
+
+  package:
+    needs: [validate, quality]
+    if: needs.validate.result == 'success' && needs.quality.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.seal.outputs.digest }}
+    steps:
+      - *checkout
+      - *node
+      - name: Confirmar o SHA da matriz e preparar uma única vez
+        env:
+          REVISION: ${{ needs.validate.outputs.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          npm ci --include=optional --ignore-scripts
+          npm run release:prepare
+      - id: seal
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest=$(sha256sum release/SHA256SUMS | cut -d' ' -f1)
+          state=$(node scripts/registry.mjs check)
+          case "$state" in
+            publish) npm run release:dry-run ;;
+            exists)
+              if [[ "$(node -p "require('./release/manifest.json').version")" == 0.1.1 ]]; then
+                node scripts/registry.mjs verify
+              else
+                node scripts/registry.mjs verify-oidc
+              fi
+              ;;
+            *) exit 1 ;;
+          esac
+          EXPECTED_DIGEST="$digest" node scripts/release.mjs verify
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [validate, quality, package]
+    if: >-
+      needs.validate.outputs.mode == 'publish' && needs.quality.result == 'success' &&
+      needs.package.result == 'success' && github.ref_type == 'tag' &&
+      github.ref != 'refs/tags/v0.1.1' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'publish'))
+    environment: npm-production
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: npm-latest
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *node
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: release
+      - &verify
+        name: Conferir origem e vínculo com o artefato aprovado
+        env:
+          EXPECTED_DIGEST: ${{ needs.package.outputs.digest }}
+          REVISION: ${{ needs.validate.outputs.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          test "$(node scripts/eligibility.mjs)" = publish
+          node scripts/release.mjs verify
+      - name: Publicar o tarball via OIDC ou confirmar a publicação existente
+        shell: bash
+        env:
+          NPM_CONFIG_USERCONFIG: /dev/null
+        run: |
+          set -euo pipefail
+          state=$(node scripts/registry.mjs check)
+          if [[ "$state" == publish ]]; then
+            tarball=$(node -p "require('./release/manifest.json').tarball")
+            if ! timeout 4m npm publish "./release/$tarball" --ignore-scripts --access public \
+              --tag latest --registry=https://registry.npmjs.org/ --fetch-retries=0; then
+              echo "::warning::Resultado incerto. Conferindo o registro sem repetir a escrita."
+            fi
+          else
+            test "$state" = exists
+          fi
+          node scripts/registry.mjs verify-oidc
+
+  release:
+    needs: [validate, package, publish]
+    if: needs.publish.result == 'success' && needs.validate.outputs.mode == 'publish'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *node
+      - *download
+      - *verify
+      - name: Verificar npm, proveniência e anexar somente os assets ausentes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.validate.outputs.sha }}
+        run: node scripts/github-release.mjs "$REVISION"

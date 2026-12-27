@@ -10,11 +10,12 @@ export const lock = JSON.parse(readFileSync(join(root, 'package-lock.json')));
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export const registry = 'https://registry.npmjs.org/';
 export const repository = 'jezreel8858/notebooklm-browser-mcp-cli';
+export const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 export function validatePackage(data, locked) {
     assert(!data.private, 'private packages cannot be published');
     assert.equal(data.name, 'notebooklm-browser-mcp-cli');
-    assert.match(data.version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
+    assert.match(data.version, stable);
     assert.equal(data.license, 'MIT');
     assert.equal(data.type, 'module');
     assert.deepEqual(data.publishConfig, { access: 'public', registry });
