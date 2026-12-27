@@ -27,9 +27,13 @@
         "typecheck": "tsc -p tsconfig.test.json",
         "prepack": "npm run build",
         "test": "node --test \"test/*.test.ts\"",
-        "test:dom": "node --test test/browser.smoke.ts"
+        "test:dom": "node --test test/browser.smoke.ts",
+        "test:h16": "npm run build && node --test test/response-length.smoke.mjs",
+        "test:h18": "npm run build && node test/performance.mjs",
+        "test:h17": "npm run build && node --test test/connected-apps.smoke.mjs"
     },
     "dependencies": {
+        "marked": "18.4.4",
         "playwright": "1.66.0"
     },
     "devDependencies": {

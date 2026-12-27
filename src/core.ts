@@ -1,11 +1,17 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { CONSULTATION_MAX_TRANSPORT_BYTES, diagramType } from './contracts.ts';
 
+import { citationLimitations, citationReport, type CitationReport } from './citations.ts';
+import type { CopyResult } from './copy.ts';
+import { compareMarkdown, reconcileTable, type CopyStatus } from './markdown.ts';
+
 export type BrowserFailureCode =
     | 'browser_start'
     | 'browser_busy'
     | 'browser_auth'
     | 'browser_target'
+    | 'browser_response_length'
+    | 'browser_external_sources'
     | 'browser_fresh_chat'
     | 'browser_history_protected'
     | 'browser_history_unstable'
@@ -39,26 +45,55 @@ export interface BrowserSnapshot {
     answer: string;
     codeBlocks: string[];
     codeDisplayTexts?: string[];
-    history?: { policy: BrowserHistoryPolicy; previousUserTurns: number; previousAnswers: number; cleared?: boolean };
+    withoutCitations?: string;
+    tableCells?: Array<Array<Array<{ text: string; plain: string }>>>;
+    history?: {
+        policy: BrowserHistoryPolicy;
+        route?: string;
+        previousUserTurns: number;
+        previousAnswers: number;
+        cleared?: boolean;
+        clearedUserTurns?: number;
+        clearedAnswers?: number;
+        confirmationObserved?: boolean;
+        emptyAfterReload?: boolean;
+    };
     references: Array<{ text: string; label: string | null }>;
     complete: boolean;
 }
 
+export type PreparationStep = 'navigate' | 'baseline' | 'preferences' | 'clear_history' | 'wait_empty' |
+    'reload' | 'verify_empty' | 'verify_length' | 'sources' | 'apps' | 'fill';
+
+export type NavigationTimes = Partial<Record<'open' | 'reload', {
+    commit: number; dom: number; composer: number; total: number;
+}>>;
+
+export type HistorySamples = Partial<Record<'baseline' | 'wait_empty' | 'verify_empty', {
+    samples: number; read_ms: number; probe_ms: number; total_ms: number;
+}>>;
+
 export interface BrowserChat {
+    historySamples?: HistorySamples;
+    navigation?: NavigationTimes;
+    preparation?: Partial<Record<PreparationStep, number>>;
     restoreSources?: () => Promise<string>;
     prepare(): Promise<number>;
-    submit(): Promise<void>;
+    /** Mark the attempt after the last UI guards, immediately before the irreversible click. */
+    submit(beforeClick?: () => void): Promise<void>;
     snapshot(): Promise<BrowserSnapshot | null>;
+    waitForChange?(timeoutMs: number): Promise<void>;
+    copy?(remainingMs: number): Promise<CopyResult & { mapping?: CitationReport }>;
 }
 
 interface BrowserClock {
     now(): number;
-    pause(): Promise<void>;
+    pause(ms: number): Promise<void>;
 }
 
 const realClock: BrowserClock = {
     now: () => performance.now(),
-    pause: () => delay(1000),
+    pause: (ms) => delay(ms),
 };
 
 export type BrowserCheckboxState = 'checked' | 'unchecked' | 'mixed' | 'unknown';
@@ -128,7 +163,8 @@ export async function waitForBrowserSources(
     let latest = verifyBrowserSources(await read());
     let previous = latest.selected_sources === null ? '' : JSON.stringify(latest);
     while (clock.now() < deadline) {
-        await clock.pause();
+        // Two equal observations remain mandatory, even when the UI is already hydrated.
+        await clock.pause(Math.min(previous ? 150 : 250, deadline - clock.now()));
         if (clock.now() >= deadline) break;
         latest = verifyBrowserSources(await read());
         const signature = latest.selected_sources === null ? '' : JSON.stringify(latest);
@@ -163,6 +199,9 @@ export async function waitForBrowserHistory(
     read: () => Promise<BrowserHistoryObservation>,
     timeoutMs: number,
     clock: BrowserClock = realClock,
+    phase: 'initial' | 'continue' | 'after_clear' = 'initial',
+    duringStability?: (state: BrowserHistoryObservation) => Promise<void>,
+    waitForTurnChange?: (ms: number, state: BrowserHistoryObservation) => Promise<boolean>,
 ): Promise<BrowserHistoryObservation | null> {
     const deadline = clock.now() + timeoutMs;
     let previous: BrowserHistoryObservation | null = null;
@@ -174,7 +213,28 @@ export async function waitForBrowserHistory(
         else stable = 1;
         if (stable >= 3 && state.layoutKnown !== false) return state;
         previous = state;
-        await clock.pause();
+        // Preserve the original two-second horizon for destructive operations and
+        // apparently empty pages. A confirmed clear is checked again after reload.
+        const quick = phase === 'after_clear' ||
+            (phase === 'continue' && state.userTurns > 0 && state.userTurns === state.answers);
+        // Spend only idle time on preparation. Never shorten the interval between two samples
+        // or leave background work running when we abort the operation.
+        const next = Math.min(deadline, clock.now() + (quick ? 250 : 1000));
+        if (phase === 'initial' && stable === 2 && !state.draftPresent && duringStability) {
+            await duringStability(state);
+        }
+        // An initially empty notebook may still be hydrating. A new turn starts
+        // a full observation window, never an early third vote for stability.
+        const hydrating = !state.userTurns || state.userTurns !== state.answers;
+        if (waitForTurnChange && phase === 'initial' && state.layoutKnown !== false &&
+            !state.draftPresent && hydrating && next > clock.now() &&
+            await waitForTurnChange(next - clock.now(), state)) {
+            previous = null;
+            stable = 0;
+            continue;
+        }
+        const remaining = next - clock.now();
+        if (remaining > 0) await clock.pause(remaining);
     }
     return null;
 }
@@ -373,6 +433,57 @@ export function renderBrowserAnswer(snapshot: BrowserSnapshot) {
 }
 
 /** Stability alone is not completion. Require a positive, answer-scoped UI completion signal. */
+/** One native write per stable turn. The DOM remains independent evidence and a bounded fallback. */
+export function selectBrowserAnswer(snapshot: BrowserSnapshot, copied?: CopyResult) {
+    let status: CopyStatus = copied?.status ?? 'NOT_CHECKED';
+    if (copied?.status === 'COPIED') {
+        const comparison = compareMarkdown(copied.text, snapshot);
+        if (comparison !== 'MISMATCH') {
+            return {
+                answer: copied.text,
+                format: 'native_markdown',
+                native: status,
+                limited: false,
+                unplacedBlocks: 0,
+                limitations: comparison === 'DOM_REFERENCES'
+                    ? ['Native copy omits citation markers. See references captured from the visible answer.']
+                    : [],
+            };
+        }
+        const repaired = reconcileTable(copied.text, snapshot);
+        if (repaired) {
+            return {
+                answer: repaired.text,
+                format: 'repaired_markdown',
+                native: status,
+                limited: !repaired.verified,
+                unplacedBlocks: 0,
+                table: {
+                    escaped_pipes: repaired.repairs,
+                    verified_against_dom: repaired.verified,
+                    original_markdown: copied.text,
+                },
+                limitations: [
+                    'Escaped literal pipes in inline table code. See table_repair for the original Markdown.',
+                    ...(!repaired.verified ? ['The UI truncated cells. Recovered content is not fully verified.'] : []),
+                    ...(repaired.result === 'DOM_REFERENCES' ? ['Native copy omits citation markers. See references captured from the visible answer.'] : []),
+                ],
+            };
+        }
+        status = 'MISMATCH';
+    }
+    const rendered = renderBrowserAnswer(snapshot);
+    return {
+        ...rendered,
+        format: 'rendered_markdown',
+        native: status,
+        limited: rendered.unplacedBlocks > 0 || status !== 'NOT_CHECKED',
+        limitations: status === 'NOT_CHECKED'
+            ? ['Native Markdown was not checked.']
+            : ['Native copy unavailable or inconsistent with the visible answer. Returning the DOM fallback.'],
+    };
+}
+
 export async function queryBrowserChat(
     chat: BrowserChat,
     timeoutMs: number,
@@ -391,36 +502,59 @@ export async function queryBrowserChat(
     }
     // Exactly one submit attempt. No retries even if the click or subsequent observation fails.
     const sending = clock.now();
-    beforeSubmit?.();
-    await chat.submit();
+    await chat.submit(() => {
+        checkDeadline();
+        beforeSubmit?.();
+    });
+    const submitted = clock.now();
     let previous = '';
     let stable = 0;
+    let ready = submitted;
     while (clock.now() < deadline) {
         const snapshot = await chat.snapshot();
         checkDeadline();
-        if (snapshot && Buffer.byteLength(JSON.stringify(snapshot)) > CONSULTATION_MAX_TRANSPORT_BYTES) {
+        const signature = snapshot ? JSON.stringify(snapshot) : '';
+        if (signature && Buffer.byteLength(signature) > CONSULTATION_MAX_TRANSPORT_BYTES) {
             throw new BrowserFailure('browser_limit');
         }
         if (snapshot?.complete && snapshot.answer.trim()) {
-            const signature = JSON.stringify(snapshot);
             stable = signature === previous ? stable + 1 : 1;
+            if (stable === 1) ready = clock.now();
             previous = signature;
             if (stable >= 3) {
-                const rendered = renderBrowserAnswer(snapshot);
+                const confirmed = clock.now();
+                const copy = await chat.copy?.(deadline - confirmed);
+                checkDeadline();
+                const rendered = selectBrowserAnswer(snapshot, copy);
+                const mapping = copy?.mapping ?? citationReport(snapshot.references);
+                checkDeadline();
+                const captured = clock.now();
                 return {
                     status: 'success',
                     // Operational success is distinct from native format and semantic verification.
-                    partial: rendered.unplacedBlocks > 0,
+                    partial: rendered.limited,
                     answer: rendered.answer,
                     references: snapshot.references,
                     browser_capture: {
-                        format: 'rendered_markdown',
+                        format: rendered.format,
+                        ...('table' in rendered ? { table_repair: rendered.table } : {}),
                         capture_version: 1,
                         response_complete: true,
-                        capture_integrity: rendered.unplacedBlocks > 0 ? 'LIMITED' : 'NO_DETECTED_LOSS',
+                        capture_integrity: rendered.limited ? 'LIMITED' : 'NO_DETECTED_LOSS',
                         unplaced_code_blocks: rendered.unplacedBlocks,
-                        native_markdown: 'NOT_CHECKED',
+                        native_markdown: rendered.native,
                         selected_source_count: selectedSources,
+                        ...(chat.navigation ? { navigation_ms: { ...chat.navigation } } : {}),
+                        ...(chat.historySamples ? { history_samples: { ...chat.historySamples } } : {}),
+                        ...(chat.preparation ? { prepare_ms: { ...chat.preparation } } : {}),
+                        timing_ms: {
+                            prepare: Math.round(sending - started),
+                            submit: Math.round(submitted - sending),
+                            wait_for_answer: Math.round(ready - submitted),
+                            stabilize: Math.round(confirmed - ready),
+                            capture: Math.round(captured - confirmed),
+                            total: Math.round(captured - started),
+                        },
                         ...(chat.restoreSources
                             ? {
                                   preparation_ms: Math.round(sending - started),
@@ -428,11 +562,12 @@ export async function queryBrowserChat(
                                   total_ms: Math.round(clock.now() - started),
                               }
                             : {}),
-                        citation_mapping: 'NOT_CHECKED',
+                        ...mapping,
                         code_blocks: snapshot.codeBlocks,
                         ...(snapshot.history ? { history: snapshot.history } : {}),
                         limitations: [
-                            'Native Markdown and citation-to-source mapping are not verified.',
+                            ...rendered.limitations,
+                            ...citationLimitations(mapping),
                             ...(rendered.unplacedBlocks
                                 ? ['Some code blocks were appended without a verified position.']
                                 : []),
@@ -447,7 +582,13 @@ export async function queryBrowserChat(
             stable = 0;
             previous = '';
         }
-        await clock.pause();
+        // Incomplete turns keep a bounded cadence. Shorter sampling is only
+        // allowed after the answer-scoped completion signal. Changes reset it.
+        const remaining = deadline - clock.now();
+        if (remaining <= 0) break;
+        const interval = Math.min(stable ? 250 : 1000, remaining);
+        if (!snapshot && chat.waitForChange) await chat.waitForChange(interval);
+        else await clock.pause(interval);
     }
     throw new BrowserFailure('browser_timeout');
 }

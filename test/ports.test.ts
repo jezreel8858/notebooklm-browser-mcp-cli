@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { run, allowlist, targetId, InvalidInput } from '../src/command.ts';
 import { server } from '../src/server.ts';
 import { acquireLock, browserEnvironment } from '../src/runtime.ts';
+import { parseRequest } from '../src/contracts.ts';
 import { query, inspect } from '../src/index.ts';
 
 const id = '11111111-2222-3333-4444-555555555555';
@@ -32,11 +33,12 @@ test('only the specified HTTPS endpoint or a nonzero UUID is accepted', () => {
     for (const raw of [undefined, '', id + ',', id + ',*']) assert.equal(allowlist(raw).size, 0);
 });
 
-test('standalone input never supplies a profile, a source plan, credentials or history deletion', async () => {
+test('standalone input never supplies a profile, a source plan, credentials or a deletion override', async () => {
     for (const patch of [
         { home: '/tmp' },
         { history: 'delete' },
         { allowClear: true },
+        { clearHistoryOnFresh: true },
         { sourcePlan: {} },
         { cookies: 'dummy' },
         { question: ' ' },
@@ -109,6 +111,11 @@ test('MCP advertises two tools and rejects unauthorized targets and extra action
         list.tools.map((t) => t.name),
         ['notebook_check', 'notebook_query'],
     );
+    const check = list.tools.find(t => t.name === 'notebook_check')!;
+    const query = list.tools.find(t => t.name === 'notebook_query')!;
+    assert.equal(check.annotations?.readOnlyHint, true);
+    assert.equal(query.annotations?.destructiveHint, true);
+    assert.match(query.description!, /exclui o histórico/);
     const unauthorized = await client.callTool(params);
     assert.equal(unauthorized.isError, true);
     assert.deepEqual(unauthorized.structuredContent, {
@@ -132,7 +139,7 @@ test('MCP preserves rendered data and a timeout never causes a second attempt', 
         t,
         server(allowed, async (cmd, request, ids) => {
             assert.equal(cmd, 'query');
-            assert.deepEqual(request, { ...params.arguments, history: 'fresh', timeoutSeconds: 300 });
+            assert.deepEqual(request, { ...params.arguments, history: 'fresh', timeoutSeconds: 300, webSearch: false, googleDrive: false });
             assert(ids.has(id));
             calls++;
             return calls === 1 ? answer : { status: 'error', category: 'browser_timeout' };
@@ -170,4 +177,85 @@ test('concurrency is rejected, cancellation never queues a new submission', asyn
     await assert.rejects(pending);
     await stopped.promise;
     assert.equal(calls, 1);
+});
+
+test('H16 rejects invalid or duplicate lengths and keeps check read-only', async (t) => {
+    for (const responseLength of [null, true, 'Longer', 'detailed', '', 1]) {
+        await assert.rejects(run('query', { ...params.arguments, responseLength }, allowed), InvalidInput);
+    }
+    await assert.rejects(run('check', { notebookId: id, responseLength: 'longer' }, allowed), InvalidInput);
+    for (const args of [
+        ['query', id, '--response-length'],
+        ['query', id, '--response-length', 'medium'],
+        ['query', id, '--response-length', 'default', '--response-length', 'shorter'],
+        ['check', id, '--response-length', 'longer'],
+    ]) {
+        const result = spawnSync(process.execPath, ['src/cli.ts', ...args], { input: userQuestion, encoding: 'utf8' });
+        assert.equal(result.status, 2);
+        assert.equal(JSON.parse(result.stdout).category, 'invalid_arguments');
+        assert(!result.stderr.includes(userQuestion));
+    }
+
+    const client = await connect(t, server(allowed, async () => assert.fail('invalid input reached the adapter')));
+    const invalid = await client.callTool({ ...params, arguments: { ...params.arguments, responseLength: 'medium' } });
+    assert.equal(invalid.isError, true);
+    const write = await client.callTool({
+        name: 'notebook_check', arguments: { notebookId: id, responseLength: 'shorter' },
+    });
+    assert.equal(write.isError, true);
+});
+
+test('H16 exposes a typed, opt-in preference and respects the allowlist', async () => {
+    const base = { ...params.arguments, timeoutSeconds: 30 };
+    assert.deepEqual(parseRequest(base), base);
+    for (const responseLength of ['default', 'longer', 'shorter'] as const) {
+        const input = { ...base, responseLength };
+        assert.deepEqual(parseRequest(input), input);
+        const denied = await run('query', input, new Set());
+        assert.deepEqual(denied, { status: 'error', category: 'notebook_not_allowed', before_submit: true });
+    }
+    assert.throws(() => parseRequest({ ...base, responseLength: 'auto' }), /responseLength/);
+});
+
+test('H17 only accepts booleans, without broadening check or bypassing authorization', async t => {
+    const base = { ...params.arguments, timeoutSeconds: 30 };
+    const calls: unknown[] = [];
+    const client = await connect(t, server(allowed, async (_cmd, input) => {
+        calls.push(input);
+        return { status: 'ok' };
+    }));
+    for (const key of ['webSearch', 'googleDrive']) {
+        for (const value of [null, 1, 'false', 'true', {}, []]) {
+            const bad = { ...base, [key]: value };
+            assert.throws(() => parseRequest(bad), /booleanos/);
+            await assert.rejects(run('query', bad, allowed), InvalidInput);
+            assert.equal((await client.callTool({ ...params, arguments: bad })).isError, true);
+        }
+        const write = { notebookId: id, [key]: true };
+        await assert.rejects(run('check', write, allowed), InvalidInput);
+        assert.equal((await client.callTool({ name: 'notebook_check', arguments: write })).isError, true);
+        for (const value of [true, false]) {
+            const input = { ...base, [key]: value };
+            assert.deepEqual(parseRequest(input), input);
+            assert.deepEqual(await run('query', input, new Set()), {
+                status: 'error', category: 'notebook_not_allowed', before_submit: true,
+            });
+        }
+    }
+    assert.deepEqual(calls, []);
+    for (const opt of [{ webSearch: true, googleDrive: true }, {}])
+        assert.equal((await client.callTool({ ...params, arguments: { ...base, ...opt } })).isError, false);
+    assert.deepEqual(calls, [true, false].map(value => ({
+        ...base, history: 'fresh', webSearch: value, googleDrive: value,
+    })));
+});
+
+test('H17 CLI accepts opt-in flags only once and only on query', () => {
+    for (const flag of ['--web-search', '--google-drive']) {
+        for (const args of [['query', id, flag, flag], ['query', id, flag, 'false'], ['check', id, flag]]) {
+            const result = spawnSync(process.execPath, ['src/cli.ts', ...args], { input: userQuestion, encoding: 'utf8' });
+            assert.equal(result.status, 2);
+            assert.equal(JSON.parse(result.stdout).category, 'invalid_arguments');
+        }
+    }
 });

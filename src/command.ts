@@ -29,21 +29,24 @@ export async function run(
     signal?: AbortSignal,
 ) {
     const fields =
-        command === 'check' ? ['notebookId', 'history'] : ['notebookId', 'history', 'question', 'timeoutSeconds'];
+        command === 'check'
+            ? ['notebookId', 'history']
+            : ['notebookId', 'history', 'question', 'timeoutSeconds', 'responseLength', 'webSearch', 'googleDrive'];
     if (!record(args) || Object.keys(args).some((k) => !fields.includes(k))) throw new InvalidInput();
     const id = targetId(args.notebookId);
     if (allowed && !allowed.has(id)) return { status: 'error', category: 'notebook_not_allowed', before_submit: true };
     if (args.history !== undefined && args.history !== 'fresh' && args.history !== 'continue') throw new InvalidInput();
     const history = parseBrowserHistory(args.history);
-    const session: Session = { history, ...(signal ? { signal } : {}) };
+    const session: Session = { history, clearHistoryOnFresh: history === 'fresh', ...(signal ? { signal } : {}) };
     if (command === 'check') {
         try {
-            const { observation, failure, fresh } = await check(id, session);
+            const { observation, failure, fresh, isolation } = await check(id, session);
             return {
                 status: failure ? 'error' : 'ready',
                 notebookId: id,
                 category: failure,
                 fresh_chat: fresh,
+                isolation,
                 observation,
                 query_submitted: false,
             };

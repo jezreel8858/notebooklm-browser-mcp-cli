@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import { responseLengths } from './contracts.ts';
 import { InvalidInput, run, uuid } from './command.ts';
 
 const common = {
@@ -8,7 +9,7 @@ const common = {
     history: z
         .enum(['fresh', 'continue'])
         .default('fresh')
-        .describe('Use continue apenas quando o usuário autorizar o contexto da conversa existente.'),
+        .describe('Em consultas, fresh (padrão) exclui o histórico do notebook antes de enviar. continue preserva e usa a conversa. A verificação é somente leitura.'),
 };
 
 const reply = (body: Record<string, unknown>): CallToolResult => ({
@@ -55,13 +56,18 @@ export function server(allowed: ReadonlySet<string>, invoke: Invoke = run) {
         'notebook_query',
         {
             description:
-                'Envia uma pergunta no Chrome. Retorna texto renderizado, marcadores de citações e limitações. Não repita após um resultado incerto.',
+                'Envia uma pergunta no Chrome. Por padrão exclui o histórico de conversa existente e desativa Web e Google Drive. Retorna Markdown da cópia nativa ou captura limitada do DOM, referências e limitações. Não repita após um resultado incerto.',
             inputSchema: z.strictObject({
                 ...common,
+                webSearch: z.boolean().default(false).describe('Permitir pesquisa na Web nesta consulta.'),
+                googleDrive: z.boolean().default(false).describe('Permitir o uso do Google Drive já conectado nesta consulta.'),
+                responseLength: z.enum(responseLengths).optional().describe(
+                    'Salva o tamanho no notebook. default = Padrão, longer = Mais longa, shorter = Mais curta. Omita para preservar o tamanho atual.',
+                ),
                 question: z.string().min(1).max(3500),
                 timeoutSeconds: z.number().int().min(30).max(600).default(300),
             }),
-            annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+            annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
         },
         (input, extra) => call('query', input, extra.signal),
     );

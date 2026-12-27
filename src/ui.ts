@@ -1,3 +1,5 @@
+import { connectedApps } from './connected-apps.ts';
+import { chatControl, notebookSettings, syncResponseLength, visibleDialogs, type TrackLength } from './settings.ts';
 import { sourceControls, sourceIdentityCheck } from './sources.ts';
 import { sourceGroups, sourceRows, type GroupMaster } from './groups.ts';
 import fs from 'node:fs';
@@ -18,7 +20,7 @@ import {
     correlateBrowserTranscript,
     compareBrowserQuestion,
     matchesBrowserInput,
-    renderBrowserAnswer,
+    selectBrowserAnswer,
     isComposerGenerating,
     summarizeBrowserTranscript,
     type BrowserChat,
@@ -28,32 +30,45 @@ import {
     type BrowserSnapshot,
     type BrowserTranscriptTurn,
     type ComposerState,
+    type PreparationStep,
+    type NavigationTimes,
+    type HistorySamples,
 } from './core.ts';
 
+import { citationLimitations, inspectCitations, type CitationReport } from './citations.ts';
+import { copyResponseInPage, type CopyResult } from './copy.ts';
 import { browserChatDom, inspectBrowserAnswer, inspectBrowserTranscript, inspectChatLayout } from './dom.ts';
 
 // The adapter depends on a small subset of the Playwright public API.
 // These are the only operations used from its public API.
 interface Locator extends GroupMaster {
     count(): Promise<number>;
+    filter(options: { hasNot: Locator } | { hasText: RegExp } | { has: Locator }): Locator;
+    press(key: string, options: { timeout: number }): Promise<void>;
     getByRole(role: 'button' | 'menuitem', options: { name: RegExp }): Locator;
     nth(index: number): Locator;
     locator(selector: string): Locator;
+    hover(options: { timeout: number; position?: { x: number; y: number } }): Promise<void>;
     click(options: { timeout: number }): Promise<void>;
     fill(value: string, options: { timeout: number }): Promise<void>;
     inputValue(options: { timeout: number }): Promise<string>;
     isChecked(options: { timeout: number }): Promise<boolean>;
     isEnabled(options: { timeout: number }): Promise<boolean>;
     isVisible(): Promise<boolean>;
-    waitFor(options: { state: 'visible'; timeout: number }): Promise<void>;
+    waitFor(options: { state: 'visible' | 'hidden'; timeout: number }): Promise<void>;
     evaluate<T>(fn: (element: HTMLElement) => T): Promise<T>;
-    evaluate<T, A>(fn: (element: HTMLElement, arg: A) => T, arg: A): Promise<T>;
+    evaluate<T, A>(fn: (element: HTMLElement, arg: A) => T, arg: A, options?: { timeout: number }): Promise<T>;
     evaluateAll<T>(fn: (elements: HTMLElement[]) => T): Promise<T>;
     evaluateAll<T, A>(fn: (elements: HTMLElement[], arg: A) => T, arg: A): Promise<T>;
 }
 
 export interface Page {
-    goto(url: string, options: { waitUntil: 'domcontentloaded'; timeout: number }): Promise<unknown>;
+    mouse?: { move(x: number, y: number): Promise<void> };
+    waitForFunction?(
+        fn: (selector: string) => boolean, selector: string, options: { polling: number; timeout: number },
+    ): Promise<{ dispose(): Promise<void> }>;
+    waitForLoadState?(state: 'domcontentloaded', options: { timeout: number }): Promise<void>;
+    goto(url: string, options: { waitUntil: 'domcontentloaded' | 'commit'; timeout: number }): Promise<unknown>;
     url(): string;
     locator(selector: string): Locator;
     getByRole(role: 'button' | 'checkbox' | 'menuitem', options: { name: RegExp; includeHidden?: boolean }): Locator;
@@ -90,15 +105,14 @@ const ui = {
     userTurns: browserChatDom.user,
     sources: sourceRows,
     sourceTotal: '.cover-subtitle-source-count',
-    newChat: /^(new chat|new conversation|nova conversa|novo chat|iniciar nova conversa)$/i,
+    newChat: /^(new chat|new conversation|start (?:a )?new (?:chat|conversation)|nova conversa|novo chat|iniciar (?:uma )?nova conversa|iniciar (?:um )?novo chat)$/i,
     history: /^(chat history|conversation history|histórico de chat|histórico de conversas|histórico da conversa)$/i,
-    notebookSettings:
-        'nb-icon-button[fonticonname="more_vert"] button[aria-haspopup="menu"][aria-expanded="false"]:is([aria-label="Configuração do notebook" i],[aria-label="Notebook settings" i]):visible',
+    notebookSettings,
     historyItem:
         /^(?:Excluir histórico de conversas?(?:\s*O histórico de conversas é particular\.)?|Delete (?:chat|conversation) history(?:\s*(?:Your )?(?:chat|conversation) history is private\.)?)$/i,
-    dialog: '[role="dialog"]:visible, [role="alertdialog"]:visible, mat-dialog-container:visible',
+    dialog: visibleDialogs,
     historyTitle:
-        /^(?:Excluir (?:o )?histórico (?:de|da) conversas?|Delete (?:your )?(?:chat|conversation) history)\??$/i,
+        /^(?:Excluir (?:o )?histórico (?:de|da) conversas?(?: deste notebook)?|Delete (?:your )?(?:chat|conversation) history)\??$/i,
     confirmClear: /^(?:Excluir|Excluir histórico(?: de conversas?)?|Delete|Delete (?:chat |conversation )?history)$/i,
     allSources: /^(select all|selecionar tudo|selecionar todas as fontes)$/i,
 };
@@ -191,18 +205,104 @@ async function uniqueVisible(locator: Locator): Promise<void> {
     if ((await locator.count()) !== 1) throw new BrowserFailure('browser_ui');
 }
 
-async function selectFreshChat(page: Page, notebook: string): Promise<boolean> {
+// Measure the new document at commit. A visible textarea alone never
+// authorizes reading the conversation, deleting history or submitting.
+async function navigateNotebook(
+    page: Page, question: Locator, notebookId: string, times: NavigationTimes, visit: 'open' | 'reload',
+) {
+    const start = performance.now();
+    const elapsed = () => Math.round(performance.now() - start);
+    const url = 'https://notebook.google.com/notebook/' + notebookId;
+    const early = page.waitForLoadState && page.waitForFunction;
+    const response = await page.goto(url, { waitUntil: early ? 'commit' : 'domcontentloaded', timeout: 30000 });
+    checkTarget(page, notebookId);
+    // A same-document navigation cannot prove that the cleared history persisted.
+    if (early && response === null) throw new BrowserFailure(visit === 'reload' ? 'browser_fresh_chat' : 'browser_ui');
+    const commit = elapsed();
+    let loaded = commit;
+    let ready = false;
+    if (page.waitForLoadState && page.waitForFunction) {
+        // Avoid polling during parsing and skip it entirely for an already visible field.
+        await page.waitForLoadState('domcontentloaded', { timeout: Math.max(1, 30000 - commit) });
+        checkTarget(page, notebookId);
+        loaded = elapsed();
+        // One snapshot for the common case. Keep the slow path for hydration,
+        // including a strict re-resolution after polling or a layout change.
+        ready = await question.evaluateAll(nodes => {
+            if (nodes.length > 1) return false;
+            const field = nodes[0];
+            if (!(field instanceof HTMLTextAreaElement) || !field.isConnected ||
+                getComputedStyle(field).visibility !== 'visible' || !field.checkVisibility()) return false;
+            const box = field.getBoundingClientRect();
+            return box.width > 0 && box.height > 0;
+        });
+        if (!ready) {
+            const handle = await page.waitForFunction(selector => {
+                const nodes = document.querySelectorAll(selector);
+                return nodes.length > 1 || Boolean(nodes[0]?.getClientRects().length);
+            }, ui.question, { polling: 25, timeout: actionTimeout });
+            await handle.dispose();
+        }
+    }
+    checkTarget(page, notebookId);
+    if (!ready) await uniqueVisible(question);
+    checkTarget(page, notebookId);
+    const total = elapsed();
+    if (early) times[visit] = { commit, dom: loaded - commit, composer: total - loaded, total };
+}
+
+// No polling of the transcript or transfer of its text while waiting for hydration.
+async function turnChange(page: Page, ms: number, state: BrowserHistoryObservation): Promise<boolean> {
+    return page.locator('body').evaluateAll(([body], args) => new Promise<boolean>(resolve => {
+        if (!body) return resolve(true);
+        const finish = (present: boolean) => {
+            clearTimeout(timer);
+            observer.disconnect();
+            resolve(present);
+        };
+        const check = () => {
+            if (body.querySelectorAll(args.user).length !== args.users ||
+                body.querySelectorAll(args.answer).length !== args.answers) finish(true);
+        };
+        const observer = new MutationObserver(check);
+        const timer = setTimeout(() => finish(false), args.ms);
+        observer.observe(body, { childList: true, subtree: true });
+        check();
+    }), { user: browserChatDom.user, answer: browserChatDom.answer, users: state.userTurns, answers: state.answers, ms });
+}
+
+async function selectFreshChat(page: Page, notebook: string, question: Locator, baseline: BrowserHistoryObservation) {
+    const verify = async () => {
+        checkTarget(page, notebook);
+        const current = await observeHistory(question);
+        if (current.draftPresent) throw new BrowserFailure('browser_draft_present');
+        if (!sameTurnCounts(current, baseline)) throw new BrowserFailure('browser_history_changed');
+        if ((await page.locator(ui.dialog).count()) || !(await composerIdle(question)))
+            throw new BrowserFailure('browser_fresh_chat');
+        checkTarget(page, notebook);
+    };
     let start = page.getByRole('button', { name: ui.newChat });
+    let inMenu = false;
     if ((await start.count()) === 0) {
         const history = page.getByRole('button', { name: ui.history });
         if ((await history.count()) === 0) return false;
-        if ((await history.count()) !== 1) throw new BrowserFailure('browser_fresh_chat');
-        checkTarget(page, notebook);
+        if (!(await chatControl(history)) || await page.locator('[role="menu"]:visible, .mat-mdc-menu-content:visible').count())
+            throw new BrowserFailure('browser_fresh_chat');
+        await verify();
         await history.click({ timeout: actionTimeout });
-        start = page.getByRole('menuitem', { name: ui.newChat });
-        if ((await start.count()) === 0) start = page.getByRole('button', { name: ui.newChat });
+        inMenu = true;
+        const until = performance.now() + 2500;
+        do {
+            const items = page.getByRole('menuitem', { name: ui.newChat });
+            const buttons = page.getByRole('button', { name: ui.newChat });
+            const a = await items.count(), b = await buttons.count();
+            if (a + b > 1) throw new BrowserFailure('browser_fresh_chat');
+            if (a + b === 1) { start = a ? items : buttons; break; }
+            await delay(100);
+        } while (performance.now() < until);
     }
-    if ((await start.count()) !== 1) throw new BrowserFailure('browser_fresh_chat');
+    await verify();
+    if (!(await chatControl(start, inMenu))) throw new BrowserFailure('browser_fresh_chat');
     checkTarget(page, notebook);
     await start.click({ timeout: actionTimeout });
     return true;
@@ -210,42 +310,67 @@ async function selectFreshChat(page: Page, notebook: string): Promise<boolean> {
 
 /** Only a prepared, notebook-scoped capability can reach the destructive path.
  * An unfamiliar menu, dialog or postcondition always falls back to the operator. */
+export type HistoryClearState = 'requested' | 'confirming' | 'cleared' | 'verified_empty';
+type TrackClear = (state: HistoryClearState) => void;
+
+// Compare the actual turn bodies too. Equal counts alone cannot identify a replaced conversation.
+function historyContent(page: Page) {
+    return page.locator(browserChatDom.turns).evaluateAll((nodes, selectors) =>
+        nodes.map(node => {
+            const body = node.querySelector(selectors.primaryBody) ?? node.querySelector(selectors.legacyBody);
+            return (body ?? node).textContent;
+        }), browserChatDom);
+}
+
 async function clearHistory(
     page: Page,
     question: Locator,
     request: ConsultationRequest,
     baseline: BrowserHistoryObservation,
     allowed?: () => boolean,
+    automatic?: TrackClear,
+    prechecked?: { bodies: Awaited<ReturnType<typeof historyContent>>; count: number },
 ) {
     const { notebookId, sourcePlan } = request;
     const fail = () => new BrowserFailure('browser_fresh_chat');
-    if (!allowed || !sourcePlan || baseline.userTurns !== baseline.answers || !baseline.answers) throw fail();
+    if ((sourcePlan ? !allowed || automatic : !automatic) ||
+        baseline.userTurns !== baseline.answers || !baseline.answers) throw fail();
+    const before = await historyContent(page);
+    if (prechecked && !isDeepStrictEqual(prechecked.bodies, before)) throw new BrowserFailure('browser_history_changed');
+    const sourceCount = automatic ? prechecked?.count ?? await selectedSourceCount(page) : undefined;
     const trigger = page.locator(ui.notebookSettings);
-    const dialog = page.locator(ui.dialog);
+    // Material can wrap one inner dialog in a mat-dialog-container with the same role.
+    const dialogs = page.locator(ui.dialog);
+    const dialog = dialogs.filter({ hasNot: dialogs });
     const inTranscript = (locator: Locator) =>
-        locator.evaluate((el, turns) => !!el.closest(turns), browserChatDom.turns);
+        locator.evaluate((el, turns) => !!el.closest(turns + ', .source-panel, .single-source-container, ' +
+            '[data-source-id], thinking-chain-view, [data-testid="chat-message-text"], .message-text-content'),
+            browserChatDom.turns);
     const verify = async () => {
-        const current = await observeHistory(page, question);
+        // Only independent reads overlap. The transcript and target remain the
+        // final checks before each irreversible action.
+        const [current, idle, last, selection] = await Promise.all([
+            observeHistory(question),
+            composerIdle(question),
+            inspectAnswer(page.locator(ui.answers).nth(baseline.answers - 1), false),
+            sourceCount === undefined ? undefined : observeSources(page),
+        ]);
         if (current.draftPresent) throw new BrowserFailure('browser_draft_present');
         if (!sameTurnCounts(baseline, current)) throw new BrowserFailure('browser_history_changed');
-        if (
-            !(await composerIdle(question)) ||
-            !(await inspectAnswer(page.locator(ui.answers).nth(baseline.answers - 1), false)).complete
-        )
-            throw fail();
-        if (!allowed()) throw new BrowserFailure('browser_history_protected');
+        if (!idle || !last.complete) throw fail();
+        if (selection && verifyBrowserSources(selection).selected_sources !== sourceCount)
+            throw new BrowserFailure('browser_sources');
+        if (!isDeepStrictEqual(before, await historyContent(page))) throw new BrowserFailure('browser_history_changed');
+        if (allowed && !allowed()) throw new BrowserFailure('browser_history_protected');
         checkTarget(page, notebookId);
     };
     try {
-        if (
-            (await trigger.count()) !== 1 ||
-            (await inTranscript(trigger)) ||
-            (await dialog.count()) ||
-            (await page.locator('.mat-mdc-menu-content:visible').count())
-        )
-            throw fail();
+        const [triggers, openDialogs, openMenus] = await Promise.all([
+            trigger.count(), dialog.count(), page.locator('.mat-mdc-menu-content:visible').count(),
+        ]);
+        if (triggers !== 1 || openDialogs || openMenus || await inTranscript(trigger)) throw fail();
         checkTarget(page, notebookId);
-        if (!(await linkedSources(page, notebookId, sourcePlan.available)).identity.matched)
+        if (sourcePlan && !(await linkedSources(page, notebookId, sourcePlan.available)).identity.matched)
             throw new BrowserFailure('browser_sources');
         const turns = await observeTranscript(page, '');
         if (
@@ -257,26 +382,43 @@ async function clearHistory(
         await trigger.click({ timeout: 3000 });
         const item = page.locator('.mat-mdc-menu-content:visible').getByRole('menuitem', { name: ui.historyItem });
         await item.waitFor({ state: 'visible', timeout: 3000 });
-        if (
-            (await item.count()) !== 1 ||
-            (await inTranscript(item)) ||
-            (await dialog.count()) ||
-            (await item.locator('.chat-history-menu-item').count()) !== 1
-        )
-            throw fail();
+        const [menus, items, dialogsOpen, labels] = await Promise.all([
+            page.locator('.mat-mdc-menu-content:visible').count(), item.count(),
+            dialog.count(), item.locator('.chat-history-menu-item').count(),
+        ]);
+        if (menus !== 1 || items !== 1 || dialogsOpen || labels !== 1) throw fail();
+        const [inside, validIcon] = await Promise.all([
+            inTranscript(item),
+            !automatic || item.evaluate(el => {
+                const icons = el.querySelectorAll('mat-icon');
+                return el.tagName === 'BUTTON' && icons.length === 1 && icons[0]?.textContent?.trim() === 'delete';
+            }),
+        ]);
+        if (inside || !validIcon) throw fail();
         await verify();
+        automatic?.('requested');
         await item.click({ timeout: 3000 });
         // Accept an immediate clear or a single history-specific dialog. No generic page-wide delete.
-        const deadline = performance.now() + 6000;
+        const deadline = performance.now() + 12000;
         let confirmed = false;
         while (performance.now() < deadline) {
             checkTarget(page, notebookId);
-            const dialogs = await dialog.count();
-            if (!dialogs) {
+            const count = await dialogs.count();
+            if (!count) {
                 const layout = await readChatLayout(page);
-                if (knownLayout(layout) && !layout.user_turns && !layout.answers) return;
+                if (knownLayout(layout) && !layout.user_turns && !layout.answers) {
+                    automatic?.('cleared');
+                    return { sourceCount, confirmed };
+                }
             } else if (!confirmed) {
-                if (dialogs !== 1 || (await inTranscript(dialog))) throw fail();
+                if ((await dialog.count()) !== 1 || (await inTranscript(dialog))) throw fail();
+                if (count !== 1 && !(await dialogs.evaluateAll(nodes => {
+                    const outer = nodes[0], inner = nodes[1];
+                    if (nodes.length !== 2 || outer?.tagName !== 'MAT-DIALOG-CONTAINER' ||
+                        !inner || !outer.contains(inner) || inner.getAttribute('role') !== 'dialog') return false;
+                    return outer.innerText.trim() === inner.innerText.trim() &&
+                        outer.querySelectorAll('button').length === inner.querySelectorAll('button').length;
+                }))) throw fail();
                 await verify();
                 const title = await dialog.evaluate((el) =>
                     (
@@ -290,9 +432,17 @@ async function clearHistory(
                 );
                 const confirm = dialog.getByRole('button', { name: ui.confirmClear });
                 if (!ui.historyTitle.test(title) || (await confirm.count()) !== 1) throw fail();
+                const [visible, enabled, unsafe] = await Promise.all([
+                    confirm.isVisible(), confirm.isEnabled({ timeout: 1500 }),
+                    dialog.evaluate(el => /(?:excluir (?:o |este )?(?:notebook|caderno|livro|fonte)|delete (?:the |this )?(?:notebook|source))/i.test(el.innerText)),
+                ]);
+                if (!visible || !enabled || unsafe) throw fail();
+                await verify();
                 checkTarget(page, notebookId);
+                automatic?.('confirming');
                 confirmed = true;
                 await confirm.click({ timeout: 3000 });
+                continue; // Check immediately. The confirmation is never repeated.
             }
             await delay(100);
         }
@@ -311,12 +461,14 @@ function knownLayout(layout: Awaited<ReturnType<typeof readChatLayout>>): boolea
     return layout.unclassified_bodies === 0 && layout.ambiguous_turns === 0;
 }
 
-async function observeHistory(page: Page, question: Locator): Promise<BrowserHistoryObservation> {
-    const [layout, input] = await Promise.all([readChatLayout(page), question.inputValue({ timeout: actionTimeout })]);
+async function observeHistory(question: Locator): Promise<BrowserHistoryObservation> {
+    const layout = await question.evaluateAll(inspectChatLayout, browserChatDom)
+        .catch(() => { throw new BrowserFailure('browser_ui'); });
+    if (layout.draft_present === undefined) throw new BrowserFailure('browser_ui');
     return {
         userTurns: layout.user_turns,
         answers: layout.answers,
-        draftPresent: input !== '',
+        draftPresent: layout.draft_present,
         layoutKnown: knownLayout(layout),
     };
 }
@@ -338,15 +490,37 @@ async function observeTranscript(page: Page, question: string): Promise<BrowserT
     return (await observeTranscriptDetails(page, question)).turns;
 }
 
-function stableHistory(page: Page, question: Locator, expectTurns = false) {
+async function stableHistory(
+    page: Page, question: Locator, expectTurns = false,
+    phase: 'initial' | 'continue' | 'after_clear' = 'initial',
+    duringStability?: (state: BrowserHistoryObservation) => Promise<void>,
+    watchArrival = false,
+    metric?: { target: HistorySamples; key: keyof HistorySamples },
+) {
+    const start = performance.now();
+    let samples = 0, readMs = 0, probeMs = 0;
     const read = async () => {
-        const state = await observeHistory(page, question);
+        const before = performance.now();
+        const state = await observeHistory(question);
+        readMs += performance.now() - before;
+        samples++;
         if (expectTurns && state.userTurns === 0 && state.answers === 0) {
             return { ...state, layoutKnown: false };
         }
         return state;
     };
-    return waitForBrowserHistory(read, 12000);
+    const probe = duringStability && (async (state: BrowserHistoryObservation) => {
+        const before = performance.now();
+        await duringStability(state);
+        probeMs += performance.now() - before;
+    });
+    const result = await waitForBrowserHistory(read, 12000, undefined, phase, probe,
+        watchArrival ? (ms, state) => turnChange(page, ms, state) : undefined);
+    if (metric) {
+        metric.target[metric.key] = { samples, read_ms: Math.round(readMs), probe_ms: Math.round(probeMs),
+            total_ms: Math.round(performance.now() - start) };
+    }
+    return result;
 }
 
 async function historyBaseline(
@@ -354,29 +528,124 @@ async function historyBaseline(
     question: Locator,
     historyPolicy: BrowserHistoryPolicy,
     request: ConsultationRequest,
+    mark: (step: PreparationStep) => void,
+    navigation: NavigationTimes,
+    historySamples: HistorySamples,
     allowed?: () => boolean,
+    automatic?: TrackClear,
+    trackLength?: TrackLength,
 ) {
     let cleared = false;
-    let baseline = await stableHistory(page, question);
+    let removal: { clearedUserTurns: number; clearedAnswers: number; confirmationObserved: boolean;
+        emptyAfterReload: boolean } | undefined;
+    let priorSourceCount: number | undefined;
+    let route = historyPolicy === 'continue' ? 'continue' : 'empty';
+    const guard = () => checkTarget(page, request.notebookId);
+    let checked: { bodies: Awaited<ReturnType<typeof historyContent>>; count: number } | undefined;
+    let reloadedSources: number | undefined;
+    // Only the standalone destructive path can benefit. Never change settings, sources,
+    // the transcript or the prompt until all three history observations have settled.
+    const probe = async (state: BrowserHistoryObservation) => {
+        if (!automatic || request.responseLength || checked || !state.answers || state.answers !== state.userTurns) return;
+        guard();
+        const [idle, last, bodies] = await Promise.all([
+            composerIdle(question), inspectAnswer(page.locator(ui.answers).nth(state.answers - 1), false),
+            historyContent(page),
+        ]);
+        if (!idle || !last.complete) return;
+        // No changes in probe mode. Join both operations even on failure so
+        // no pending menu interaction can race a later action or cleanup.
+        const [apps, sources] = await Promise.allSettled([
+            connectedApps(page, request, 'probe', guard), selectedSourceCount(page),
+        ]);
+        if (apps.status === 'rejected') throw apps.reason;
+        if (sources.status === 'rejected') throw sources.reason;
+        guard();
+        checked = { bodies, count: sources.value };
+    };
+    let baseline = await stableHistory(page, question, false, historyPolicy === 'continue' ? 'continue' : 'initial',
+        probe, !!automatic, { target: historySamples, key: 'baseline' });
+    mark('baseline');
     if (!baseline) {
         if (!knownLayout(await readChatLayout(page))) throw new BrowserFailure('browser_chat_layout');
         throw new BrowserFailure('browser_history_unstable');
     }
     if (baseline.draftPresent) throw new BrowserFailure('browser_draft_present');
-    if (historyPolicy === 'fresh' && (baseline.userTurns !== 0 || baseline.answers !== 0)) {
-        if (!(await selectFreshChat(page, request.notebookId))) {
-            await clearHistory(page, question, request, baseline, allowed);
+    const needsFresh = historyPolicy === 'fresh' && (baseline.userTurns !== 0 || baseline.answers !== 0);
+    if ((needsFresh || request.responseLength) && (baseline.userTurns !== baseline.answers ||
+        (baseline.answers > 0 && !(await inspectAnswer(page.locator(ui.answers).nth(baseline.answers - 1), false)).complete)))
+        throw new BrowserFailure('browser_history_unstable');
+    // Validate and save the preference before any destructive fresh action.
+    if (checked && !needsFresh) throw new BrowserFailure('browser_history_changed');
+    if (needsFresh || request.responseLength) {
+        if (!(await composerIdle(question))) throw new BrowserFailure('browser_history_unstable');
+        if (!checked) await connectedApps(page, request, 'probe', guard);
+    }
+    if (request.responseLength) {
+        if (request.sourcePlan) {
+            const inventory = await linkedSources(page, request.notebookId, request.sourcePlan.available);
+            if (!inventory.identity.matched) throw new BrowserFailure('browser_sources');
+        } else {
+            priorSourceCount = await selectedSourceCount(page);
+        }
+        const before = await historyContent(page);
+        await syncResponseLength(page, request.responseLength, guard, trackLength);
+        const after = await observeHistory(question);
+        if (after.draftPresent) throw new BrowserFailure('browser_draft_present');
+        if (!sameTurnCounts(baseline, after) || !isDeepStrictEqual(before, await historyContent(page)))
+            throw new BrowserFailure('browser_history_changed');
+        if (priorSourceCount !== undefined && verifyBrowserSources(await observeSources(page)).selected_sources !== priorSourceCount)
+            throw new BrowserFailure('browser_sources');
+    }
+    mark('preferences');
+    if (needsFresh) {
+        route = 'new_chat';
+        if (automatic || !(await selectFreshChat(page, request.notebookId, question, baseline))) {
+            route = automatic ? 'clear_history' : 'authorized_clear';
+            const result = await clearHistory(page, question, request, baseline, allowed, automatic, checked);
+            mark('clear_history');
+            if (automatic) {
+                priorSourceCount = result.sourceCount;
+                removal = { clearedUserTurns: baseline.userTurns, clearedAnswers: baseline.answers,
+                    confirmationObserved: result.confirmed, emptyAfterReload: false };
+                // Wait for persistence, then reopen the same target exactly once. Never retry a deletion.
+                const empty = await stableHistory(page, question, false, 'after_clear', undefined, false,
+                    { target: historySamples, key: 'wait_empty' });
+                checkTarget(page, request.notebookId);
+                if (!empty || empty.userTurns || empty.answers || empty.draftPresent || await page.locator(ui.dialog).count())
+                    throw new BrowserFailure('browser_fresh_chat');
+                mark('wait_empty');
+                await navigateNotebook(page, question, request.notebookId, navigation, 'reload');
+            }
             cleared = true;
         }
-        await uniqueVisible(question);
-        baseline = await stableHistory(page, question);
+        if (!removal) {
+            await uniqueVisible(question);
+            guard();
+        }
+        mark('reload');
+        baseline = await stableHistory(page, question, false, 'initial', async state => {
+            if (removal && !request.responseLength && !state.userTurns && !state.answers && !reloadedSources) {
+                guard();
+                reloadedSources = await selectedSourceCount(page);
+            }
+        }, false, { target: historySamples, key: 'verify_empty' });
         if (!baseline) throw new BrowserFailure('browser_history_unstable');
         if (baseline.draftPresent) throw new BrowserFailure('browser_draft_present');
         if (baseline.userTurns !== 0 || baseline.answers !== 0) throw new BrowserFailure('browser_fresh_chat');
     }
     checkTarget(page, request.notebookId);
-    if (cleared && (await page.locator(ui.dialog).count())) throw new BrowserFailure('browser_fresh_chat');
-    return { baseline, cleared };
+    if (historyPolicy === 'fresh' && (await page.locator(ui.dialog).count())) throw new BrowserFailure('browser_fresh_chat');
+    if (removal) {
+        removal.emptyAfterReload = true;
+        automatic?.('verified_empty');
+    }
+    mark('verify_empty');
+    // Fresh may have navigated to a new chat or reloaded the notebook.
+    if (request.responseLength && needsFresh)
+        await syncResponseLength(page, request.responseLength, guard, trackLength, true);
+    mark('verify_length');
+    return { baseline, cleared, route, removal, priorSourceCount, reloadedSources };
 }
 
 /** Serialized by Playwright: keep this callback independent of Node and other functions. */
@@ -398,16 +667,14 @@ function observeCheckboxes(elements: HTMLElement[]): BrowserCheckboxState[] {
 async function observeSources(page: Page) {
     // includeHidden handles a collapsed panel whose actual checkbox remains mounted.
     const master = page.getByRole('checkbox', { name: ui.allSources, includeHidden: true });
-    const masters = await master.evaluateAll(observeCheckboxes);
-    const rows = await page.locator(ui.sources).evaluateAll(observeCheckboxes);
-    const notebookCount = await page.locator(ui.sourceTotal).evaluateAll((elements) => {
+    const readNotebookCount = (elements: HTMLElement[]) => {
         const values = new Set<number>();
         for (const element of elements) {
             const match = /^\s*(\d+)\s+(?:fontes?|sources?)\s*$/i.exec(element.textContent ?? '');
             if (match) values.add(Number(match[1]));
         }
         return values.size === 1 ? ([...values][0] ?? null) : null;
-    });
+    };
     // The actual UI shows e.g. "43 fontes" beside the send control. Search only
     // the composer, never answer prose, source names or arbitrary page content.
     const readComposerCount = (input: HTMLElement, turnSelector: string) => {
@@ -430,7 +697,12 @@ async function observeSources(page: Page) {
         }
         return null;
     };
-    const composerCount = await page.locator(ui.question).evaluate(readComposerCount, browserChatDom.turns);
+    const [masters, rows, notebookCount, composerCount] = await Promise.all([
+        master.evaluateAll(observeCheckboxes),
+        page.locator(ui.sources).evaluateAll(observeCheckboxes),
+        page.locator(ui.sourceTotal).evaluateAll(readNotebookCount),
+        page.locator(ui.question).evaluate(readComposerCount, browserChatDom.turns),
+    ]);
     return {
         master_matches: masters.length,
         master_state: masters.length === 1 ? (masters[0] ?? 'unknown') : ('unknown' as const),
@@ -654,6 +926,51 @@ function inspectAnswer(answer: Locator, capture: boolean) {
     return answer.evaluate(inspectBrowserAnswer, { selectors: browserChatDom, capture });
 }
 
+type FinalTurn = {
+    turns: BrowserTranscriptTurn[];
+    snapshot: Awaited<ReturnType<typeof inspectAnswer>>;
+};
+
+async function copyFinalTurn(
+    page: Page,
+    notebookId: string,
+    question: string,
+    turn: FinalTurn,
+    remainingMs: number,
+): Promise<CopyResult & { mapping: CitationReport }> {
+    const started = performance.now();
+    const { latestAnswerIndex, latestUserMatches } = summarizeBrowserTranscript(turn.turns);
+    if (latestAnswerIndex === null || !latestUserMatches || !turn.snapshot.complete)
+        throw new BrowserFailure('browser_turn_correlation');
+    const answer = page.locator(ui.answers).nth(latestAnswerIndex);
+    const verify = async (before: boolean) => {
+        checkTarget(page, notebookId);
+        if (!isDeepStrictEqual(await observeTranscript(page, question), turn.turns))
+            throw new BrowserFailure('browser_history_changed');
+        const current = await inspectAnswer(answer, true);
+        // A transient copied/checkmark icon can replace the button after a successful click.
+        if (!before && !current.busy) {
+            current.copy_control = turn.snapshot.copy_control;
+            current.complete = turn.snapshot.complete;
+        }
+        if (!isDeepStrictEqual(current, turn.snapshot)) throw new BrowserFailure('browser_history_changed');
+        checkTarget(page, notebookId);
+    };
+    await verify(true);
+    const timeout = Math.min(3000, remainingMs - (performance.now() - started));
+    if (timeout <= 0) throw new BrowserFailure('browser_timeout');
+    const result = await answer.evaluate(copyResponseInPage, {
+        selectors: browserChatDom,
+        timeout,
+        maxBytes: CONSULTATION_MAX_TRANSPORT_BYTES,
+    });
+    await verify(false);
+    const budget = remainingMs - (performance.now() - started) - 800;
+    const mapping = await inspectCitations(page, latestAnswerIndex, turn.snapshot.references, budget);
+    if (turn.snapshot.references.length) await verify(false);
+    return { ...result, mapping };
+}
+
 /** Read only the unique, complete final pair. Content alone cannot attribute an old turn. */
 async function historicalTurn(page: Page, notebookId: string, expectedQuestion: string) {
     const composer = page.locator(ui.question);
@@ -692,7 +1009,7 @@ async function historicalTurn(page: Page, notebookId: string, expectedQuestion: 
         if (JSON.stringify(first) !== JSON.stringify(await capture()))
             throw new BrowserFailure('browser_history_unstable');
     }
-    return first.snapshot;
+    return first;
 }
 
 export async function recoverBrowserTurn(
@@ -706,19 +1023,25 @@ export async function recoverBrowserTurn(
     if (!(await confirm())) return;
     if (!isDeepStrictEqual(candidate, await historicalTurn(page, target, question)))
         throw new BrowserFailure('browser_history_changed');
-    const rendered = renderBrowserAnswer(candidate);
+    const copy = await copyFinalTurn(page, target, question, candidate, actionTimeout);
+    const rendered = selectBrowserAnswer(candidate.snapshot, copy);
     return {
         status: 'success',
         partial: true,
         answer: rendered.answer,
-        references: candidate.references,
+        references: candidate.snapshot.references,
         browser_capture: {
             capture_version: 1,
             capture_integrity: 'LIMITED',
             response_complete: true,
             request_attribution: 'OPERATOR_CONFIRMED',
             original_code: originalCode,
-            code_blocks: candidate.codeBlocks,
+            ...copy.mapping,
+            code_blocks: candidate.snapshot.codeBlocks,
+            native_markdown: rendered.native,
+            format: rendered.format,
+            ...('table' in rendered ? { table_repair: rendered.table } : {}),
+            limitations: [...rendered.limitations, ...citationLimitations(copy.mapping)],
             unplaced_code_blocks: rendered.unplacedBlocks,
         },
     } as const;
@@ -742,13 +1065,15 @@ export async function checkBrowserNotebook(
     // A linked check needs the inventory, even when the user has only a subset checked.
     const linked = expectedSources ? await linkedSources(page, notebookId, expectedSources) : undefined;
     const identity = linked?.identity;
-    const sourceDiagnostics = linked?.selection ?? (await sourceSelection(page));
+    const [sourceDiagnostics, settled] = await Promise.all([
+        linked?.selection ?? sourceSelection(page),
+        stableHistory(page, question, expectedQuestion !== undefined),
+    ]);
     checkTarget(page, notebookId);
     const newChat = page.getByRole('button', { name: ui.newChat });
     const history = page.getByRole('button', { name: ui.history });
-    const settled = await stableHistory(page, question, expectedQuestion !== undefined);
     const chatLayout = await readChatLayout(page);
-    const observed = settled ?? (await observeHistory(page, question));
+    const observed = settled ?? (await observeHistory(question));
     const priorUserTurns = observed.userTurns;
     const priorAnswers = observed.answers;
     const previous =
@@ -787,9 +1112,9 @@ export async function checkBrowserNotebook(
         selected_sources: sourceDiagnostics.selected_sources,
         source_selection: sourceDiagnostics,
         ...(identity ? { source_identity: identity } : {}),
-        fresh_chat_control: (await newChat.count()) === 1,
+        fresh_chat_control: await chatControl(newChat),
         clear_history_control: (await page.locator(ui.notebookSettings).count()) === 1,
-        history_control: (await history.count()) === 1,
+        history_control: await chatControl(history),
         query_submitted: false,
         ...(transcript
             ? {
@@ -816,7 +1141,10 @@ export function browserChat(
     request: ConsultationRequest,
     historyPolicy: BrowserHistoryPolicy,
     allowClear?: () => boolean,
+    automatic?: TrackClear,
+    trackLength?: TrackLength,
 ): BrowserChat {
+    if (automatic && (historyPolicy !== 'fresh' || request.sourcePlan)) throw new BrowserFailure('browser_fresh_chat');
     if (request.sourcePlan && historyPolicy !== 'fresh') throw new BrowserFailure('browser_fresh_chat');
     const controls = request.sourcePlan
         ? sourceControls(
@@ -829,47 +1157,75 @@ export function browserChat(
         : undefined;
     const question = page.locator(ui.question);
     let preparedSourceCount = 0;
+    let removal: Awaited<ReturnType<typeof historyBaseline>>['removal'];
+    let route = '';
     let cleared = false;
     let baseline: BrowserHistoryObservation = { userTurns: 0, answers: 0, draftPresent: false };
     let transcriptBeforeClick: BrowserTranscriptTurn[] = [];
+    let finalTurn: FinalTurn | undefined;
     let activeMatchingTurnObserved = false;
+    let generatingPlaceholder: string | undefined;
     let divergentSignature = '';
     let divergentObservations = 0;
     const verifyPreparedHistory = async (): Promise<void> => {
-        if (!sameTurnCounts(baseline, await observeHistory(page, question))) {
+        const [layout, input] = await Promise.all([readChatLayout(page), question.inputValue({ timeout: actionTimeout })]);
+        if (!knownLayout(layout) || layout.user_turns !== baseline.userTurns || layout.answers !== baseline.answers) {
             throw new BrowserFailure('browser_history_changed');
         }
-        if (!matchesBrowserInput(await question.inputValue({ timeout: actionTimeout }), request.question)) {
+        if (!matchesBrowserInput(input, request.question)) {
             throw new BrowserFailure('browser_prompt_changed');
         }
     };
+    const navigation: NavigationTimes = {};
+    const historySamples: HistorySamples = {};
+    const preparation: Partial<Record<PreparationStep, number>> = {};
     return {
+        preparation,
+        navigation,
+        historySamples,
         ...(controls ? { restoreSources: controls.restore } : {}),
         async prepare() {
-            await page.goto('https://notebook.google.com/notebook/' + request.notebookId, {
-                waitUntil: 'domcontentloaded',
-                timeout: 30000,
-            });
-            checkTarget(page, request.notebookId);
-            await uniqueVisible(question);
-            ({ baseline, cleared } = await historyBaseline(page, question, historyPolicy, request, allowClear));
-            preparedSourceCount = controls ? await controls.apply() : await selectedSourceCount(page);
+            const start = performance.now();
+            let boundary = 0;
+            const mark = (step: PreparationStep) => {
+                const elapsed = Math.round(performance.now() - start);
+                preparation[step] = elapsed - boundary;
+                boundary = elapsed;
+            };
+            await navigateNotebook(page, question, request.notebookId, navigation, 'open');
+            mark('navigate');
+            const prepared = await historyBaseline(page, question, historyPolicy, request, mark, navigation, historySamples, allowClear, automatic, trackLength);
+            ({ baseline, cleared, route, removal } = prepared);
+            if (prepared.reloadedSources !== undefined) {
+                preparedSourceCount = prepared.reloadedSources;
+                if (verifyBrowserSources(await observeSources(page)).selected_sources !== preparedSourceCount)
+                    throw new BrowserFailure('browser_sources');
+            } else {
+                preparedSourceCount = controls ? await controls.apply() : await selectedSourceCount(page);
+            }
+            if (prepared.priorSourceCount !== undefined && prepared.priorSourceCount !== preparedSourceCount)
+                throw new BrowserFailure('browser_sources');
             checkTarget(page, request.notebookId);
             if (!(await composerIdle(question))) throw new BrowserFailure('browser_ui');
+            mark('sources');
+            await connectedApps(page, request, 'apply', () => checkTarget(page, request.notebookId));
+            mark('apps');
             // Recheck immediately before filling; hydration must not silently change the anchor.
-            const beforeFill = await observeHistory(page, question);
+            const beforeFill = await observeHistory(question);
             if (beforeFill.draftPresent) throw new BrowserFailure('browser_draft_present');
             if (!sameTurnCounts(baseline, beforeFill)) throw new BrowserFailure('browser_history_changed');
             await question.fill(request.question, { timeout: actionTimeout });
             await verifyPreparedHistory();
+            mark('fill');
             return preparedSourceCount;
         },
-        async submit() {
+        async submit(beforeClick) {
             checkTarget(page, request.notebookId);
             if (!controls && (await selectedSourceCount(page)) !== preparedSourceCount)
                 throw new BrowserFailure('browser_sources');
             await verifyPreparedHistory();
             checkTarget(page, request.notebookId);
+            await connectedApps(page, request, 'verify', () => checkTarget(page, request.notebookId));
             await clickSend(question, page, request.notebookId, async () => {
                 await verifyPreparedHistory();
                 transcriptBeforeClick = await observeTranscript(page, request.question);
@@ -879,12 +1235,46 @@ export function browserChat(
                 }
                 if (controls) await controls.verify();
                 await verifyPreparedHistory();
+                checkTarget(page, request.notebookId);
+                beforeClick?.();
             });
         },
+        async copy(remainingMs) {
+            if (!finalTurn) throw new BrowserFailure('browser_turn_correlation');
+            const turn = finalTurn;
+            finalTurn = undefined;
+            return copyFinalTurn(page, request.notebookId, request.question, turn, remainingMs);
+        },
+        async waitForChange(timeoutMs) {
+            // Wake on a generation signal changing, never infer success from a mutation.
+            // Keep the bounded fallback for redraws, unchanged placeholders and slow turns.
+            if (generatingPlaceholder === undefined) return delay(timeoutMs);
+            await question.evaluate((input, args) => new Promise<void>(resolve => {
+                if ((input as HTMLTextAreaElement).placeholder !== args.placeholder) return resolve();
+                const finish = () => {
+                    observer.disconnect();
+                    clearTimeout(timer);
+                    resolve();
+                };
+                const observer = new MutationObserver(finish);
+                const timer = setTimeout(finish, args.timeoutMs);
+                observer.observe(input, {
+                    attributes: true, attributeFilter: ['placeholder', 'aria-busy', 'disabled', 'readonly'],
+                });
+            }), { placeholder: generatingPlaceholder, timeoutMs });
+        },
         async snapshot(): Promise<BrowserSnapshot | null> {
+            finalTurn = undefined;
+            generatingPlaceholder = undefined;
             checkTarget(page, request.notebookId);
-            if (!knownLayout(await readChatLayout(page))) return null;
             const { state } = await observeComposer(question);
+            if (isComposerGenerating(state)) {
+                generatingPlaceholder = state.placeholder;
+                divergentSignature = '';
+                divergentObservations = 0;
+                if (activeMatchingTurnObserved) return null;
+            }
+            if (!knownLayout(await readChatLayout(page))) return null;
             const transcript = await observeTranscript(page, request.question);
             const current = summarizeBrowserTranscript(transcript);
             const prior = summarizeBrowserTranscript(transcriptBeforeClick);
@@ -900,8 +1290,6 @@ export function browserChat(
                         activeMatchingTurnObserved = true;
                     }
                 }
-                divergentSignature = '';
-                divergentObservations = 0;
                 return null;
             }
             if (state.inputEmpty !== true || !isComposerIdle(state)) return null;
@@ -929,15 +1317,20 @@ export function browserChat(
             const snapshot = await inspectAnswer(answers.nth(correlation.answerIndex), true);
             const afterCapture = await observeTranscript(page, request.question);
             if (JSON.stringify(afterCapture) !== JSON.stringify(transcript)) return null;
+            if (snapshot.complete) finalTurn = { turns: transcript, snapshot };
             return {
                 answer: snapshot.answer,
                 codeBlocks: snapshot.codeBlocks,
                 codeDisplayTexts: snapshot.codeDisplayTexts,
+                ...(snapshot.tableCells ? { tableCells: snapshot.tableCells } : {}),
+                ...(snapshot.withoutCitations !== undefined ? { withoutCitations: snapshot.withoutCitations } : {}),
                 references: snapshot.references,
                 complete: snapshot.complete,
                 history: {
                     policy: historyPolicy,
+                    route,
                     ...(cleared ? { cleared: true } : {}),
+                    ...removal,
                     previousUserTurns: baseline.userTurns,
                     previousAnswers: baseline.answers,
                 },

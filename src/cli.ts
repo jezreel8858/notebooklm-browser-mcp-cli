@@ -1,10 +1,14 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline/promises';
 import { BrowserFailure, login } from './index.ts';
+import { isResponseLength } from './contracts.ts';
 import { InvalidInput, run } from './command.ts';
 
 const usage =
-    'nlm-browser login | check <uuid-ou-url> [--continue] | query <uuid-ou-url> [--continue] [--timeout 30..600] < pergunta.txt';
+    'nlm-browser login | check <uuid-ou-url> [--continue] | query <uuid-ou-url> [--continue] [--timeout 30..600] [--response-length default|longer|shorter] [--web-search] [--google-drive] < pergunta.txt' +
+    '\nWeb e Google Drive ficam desligados por padrão em cada consulta. Use uma ou ambas as opções para ativar.' +
+    '\n--response-length salva o tamanho no notebook (Padrão, Mais longa ou Mais curta). Sem a opção, mantém o atual.' +
+    '\nquery exclui o histórico de conversa por padrão. --continue preserva e usa a conversa. check é somente leitura.';
 async function stdin() {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -41,7 +45,13 @@ async function main() {
     while (args.length) {
         const flag = args.shift();
         if (flag === '--continue' && input.history === undefined) input.history = 'continue';
-        else if (
+        else if (cmd === 'query' && flag === '--web-search' && input.webSearch === undefined) input.webSearch = true;
+        else if (cmd === 'query' && flag === '--google-drive' && input.googleDrive === undefined) input.googleDrive = true;
+        else if (cmd === 'query' && flag === '--response-length' && input.responseLength === undefined) {
+            const length = args.shift();
+            if (!isResponseLength(length)) throw new InvalidInput();
+            input.responseLength = length;
+        } else if (
             cmd === 'query' &&
             flag === '--timeout' &&
             input.timeoutSeconds === undefined &&

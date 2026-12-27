@@ -4,7 +4,8 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 
 import { browserChatDom, inspectBrowserAnswer, inspectBrowserTranscript, inspectChatLayout } from '../src/dom.ts';
-import { compareBrowserQuestion, matchesBrowserInput, queryBrowserChat } from '../src/core.ts';
+import { copyResponseInPage } from '../src/copy.ts';
+import { selectBrowserAnswer, compareBrowserQuestion, matchesBrowserInput, queryBrowserChat } from '../src/core.ts';
 export function literal(text: string) {
     let size = 3;
     for (const m of text.matchAll(/~+/g)) size = Math.max(size, m[0].length + 1);
@@ -14,6 +15,8 @@ export function literal(text: string) {
 
 import { sourceControls, sourceIdentityCheck } from '../src/sources.ts';
 import { browserChat, checkBrowserNotebook, recoverBrowserTurn } from '../src/ui.ts';
+import { inspectCitations } from '../src/citations.ts';
+import { disabledApps } from './fixtures/apps.ts';
 import { browserReadiness } from '../src/readiness.ts';
 
 interface SmokeLocator {
@@ -70,6 +73,7 @@ test('Chromium DOM smoke: exact source selection and submit guard, cards, unique
         headless: true,
     });
     try {
+        await verifyNativeCopy(await browser.newPage());
         const page = await browser.newPage();
         await verifySelection(page);
         await verifySubmitSelection(page);
@@ -199,7 +203,7 @@ async function verifySubmitSelection(page: SmokePage) {
     const html =
         '<div class="single-source-container" data-source-id="one"><input type="checkbox" checked></div>' +
         '<div class="single-source-container" data-source-id="two"><input type="checkbox" checked></div>' +
-        '<div><textarea class="query-box-input" placeholder="Faça uma pergunta ou crie algo"></textarea>' +
+        '<div>' + disabledApps + '<textarea class="query-box-input" placeholder="Faça uma pergunta ou crie algo"></textarea>' +
         '<button class="submit-button" aria-label="Enviar" onclick="this.dataset.submitted=1">Enviar</button></div>';
     // Only navigation is replaced. The adapter uses actual Chromium locators, fill and click.
     type Page = Parameters<typeof browserChat>[0];
@@ -295,6 +299,90 @@ async function verifySubmitSelection(page: SmokePage) {
         assert.equal(await page.locator('#confirm:visible').count(), 1);
         assert.equal(await page.locator('body[data-cleared],body[data-wrong],button[data-submitted]').count(), 0);
     }
+    assert.equal(browserReadiness(capable, history, false).isolation.requires_empty_notebook, true);
+    const delayed = '<button onclick="setTimeout(()=>document.querySelector(\'#routes\').hidden=false,180)">Histórico de conversas</button>' +
+        '<div role="menu" id="routes" hidden><button role="menuitem" onclick="this.parentElement.hidden=true;' +
+        'document.querySelector(\'#prior\').remove()">Iniciar uma nova conversa</button></div>';
+    const byMenu = browserChat(withMenu(delayed), request, history, () => assert.fail());
+    assert.equal(await byMenu.prepare(), 1);
+    assert.equal(await page.locator('#prior:visible, #routes:visible').count(), 0);
+    assert.equal(await byMenu.restoreSources?.(), 'RESTORED');
+    for (const unsafe of [
+        '<button data-source-id="fake" onclick="document.body.dataset.wrong=1">Nova conversa</button>',
+        '<div class="to-user-container"><button onclick="document.body.dataset.wrong=1">Nova conversa</button></div>',
+        '<button>Nova conversa</button><button>Nova conversa</button>',
+        '<button>Iniciar uma nova conversa</button>',
+    ]) {
+        await assert.rejects(browserChat(withMenu(unsafe), request, history, () => true).prepare(),
+            /browser_fresh_chat|browser_history_unstable|browser_chat_layout/);
+        assert.equal(await page.locator('body[data-wrong], body[data-cleared],button[data-submitted]').count(), 0);
+        assert.equal(await page.locator('textarea').inputValue(), '');
+    }
+    const nested = menu.replace('<div id="confirm" hidden role="dialog"><h2>Excluir histórico de conversa?</h2>',
+        '<mat-dialog-container role="dialog" id="confirm" hidden><div role="dialog">' +
+        '<h2>Excluir o histórico de conversa deste notebook</h2>')
+        .replace("this.parentElement.hidden=true;" + clear, "this.parentElement.parentElement.hidden=true;" + clear)
+        .replace('Excluir</button></div>', 'Excluir</button></div></mat-dialog-container>');
+    // CLI/MCP opt into the destructive route only for query(fresh).
+    const standalone = { notebookId: request.notebookId, question: inlineQuestion, timeoutSeconds: 45 };
+    const readyToClear = browserReadiness(capable, 'fresh', false, undefined, true);
+    assert.equal(readyToClear.isolation.status, 'REQUIRES_VERIFICATION');
+    assert.equal(readyToClear.isolation.route, 'clear_history');
+    assert.equal(readyToClear.isolation.can_clear, true);
+    assert.equal(browserReadiness(capable, 'continue', false, undefined, true).isolation.can_clear, false);
+    assert.equal(browserReadiness(capable, 'fresh', true, undefined, true).failure, 'browser_fresh_chat');
+    assert.equal(browserReadiness({ ...capable, draft_present: true }, history, false, undefined, true).isolation.can_clear, false);
+    const afterClear = '<div class="cover-subtitle-source-count">2 fontes</div>' + html;
+    const auto = (options: string, after = afterClear) => {
+        const first = withMenu(options);
+        const states: string[] = [];
+        let visits = 0;
+        const driver = { ...first, goto: async () => {
+            visits++;
+            if (visits === 1) return first.goto();
+            assert.equal(visits, 2);
+            assert.equal(await page.locator('body[data-cleared]').count(), 1);
+            assert.equal(await page.locator('textarea').inputValue(), '');
+            return page.setContent(after);
+        }};
+        return { states, chat: browserChat(driver, standalone, 'fresh', undefined, state => states.push(state)) };
+    };
+    const cleaned = auto(nested);
+    assert.equal(await cleaned.chat.prepare(), 2);
+    assert.deepEqual(cleaned.states, ['requested', 'confirming', 'cleared', 'verified_empty']);
+    assert.equal(await page.locator('textarea').inputValue(), inlineQuestion.replaceAll('\r\n', '\n'));
+    assert.equal(await submitted(), 0);
+    const reappeared = auto(nested, user + answer + afterClear);
+    await assert.rejects(reappeared.chat.prepare(), /browser_fresh_chat/);
+    assert.deepEqual(reappeared.states, ['requested', 'confirming', 'cleared']);
+    assert.equal(await page.locator('textarea').inputValue(), '');
+    assert.equal(await submitted(), 0);
+    const replacedTurn = auto(menu.replace("document.querySelector('#confirm').hidden=false",
+        "document.querySelector('#prior').querySelector('[data-testid=chat-message-text]').textContent='Mudou';" +
+        "document.querySelector('#confirm').hidden=false"));
+    await assert.rejects(replacedTurn.chat.prepare(), /browser_history_changed/);
+    assert.deepEqual(replacedTurn.states, ['requested']);
+    for (const bad of [
+        menu.replace('Excluir histórico de conversa?', 'Excluir notebook?'),
+        menu.replace('>delete<', '>delete_forever<'),
+        menu.replace('<button>Cancelar</button>', '<button>Excluir</button>'),
+        menu.replace('class="chat-history-menu-item"', 'class="other-item"'),
+    ]) {
+        await assert.rejects(auto(bad).chat.prepare(), /browser_fresh_chat/);
+        assert.equal(await page.locator('body[data-cleared],body[data-wrong],button[data-submitted]').count(), 0);
+        assert.equal(await page.locator('textarea').inputValue(), '');
+    }
+    const continuing = browserChat(withMenu(nested), standalone, 'continue');
+    assert.equal(await continuing.prepare(), 2);
+    assert.equal(await page.locator('#prior').count(), 1);
+    assert.equal(await page.locator('#menu:visible,body[data-cleared],button[data-submitted]').count(), 0);
+    await assert.rejects(browserChat(withMenu(nested), standalone, 'fresh').prepare(), /browser_fresh_chat/);
+    assert.equal(await page.locator('#prior').count(), 1);
+    const byConsent = browserChat(withMenu(nested), request, history, () => true);
+    assert.equal(await byConsent.prepare(), 1);
+    assert.equal(await page.locator('body[data-cleared]').count(), 1);
+    assert.equal(await submitted(), 0);
+    assert.equal(await byConsent.restoreSources?.(), 'RESTORED');
     const newChat = browserChat(
         withMenu(menu + '<button onclick="document.querySelector(\'#prior\').remove()">Nova conversa</button>'),
         request,
@@ -315,6 +403,7 @@ async function verifySubmitSelection(page: SmokePage) {
     assert.equal(await submitted(), 0);
     assert.equal(await immediate.restoreSources?.(), 'RESTORED');
     const chat = browserChat(withMenu(), request, 'fresh', () => true);
+    const native = 'TEST-123 [2] verificado. [1]\n\n```mermaid\n' + diagram + '\n```\n\n**Conclusão preservada**';
     const result = await queryBrowserChat(
         {
             ...chat,
@@ -329,6 +418,20 @@ async function verifySubmitSelection(page: SmokePage) {
                 await page
                     .locator('body')
                     .evaluate((body, pair) => body.insertAdjacentHTML('afterbegin', pair), inlineCard + reply);
+                await page.locator('body').evaluate((body, markdown) => {
+                    const button = body.querySelector<HTMLButtonElement>('button[aria-label="Copiar resposta"]')!;
+                    button.setAttribute('aria-label', 'Copiar resposta de modelo para a área de transferência');
+                    button.innerHTML = '<mat-icon aria-hidden="true">copy</mat-icon>';
+                    button.onclick = () => {
+                        body.dataset.copies = String(Number(body.dataset.copies ?? '0') + 1);
+                        const input = document.createElement('textarea');
+                        body.append(input);
+                        input.value = markdown;
+                        input.select();
+                        document.execCommand('copy');
+                        input.remove();
+                    };
+                }, native);
             },
         },
         60_000,
@@ -338,6 +441,9 @@ async function verifySubmitSelection(page: SmokePage) {
     assert.equal(result.browser_capture.history?.cleared, true);
     assert.equal(await page.locator('body[data-cleared]:not([data-wrong])').count(), 1);
     assert.equal(result.partial, false);
+    assert.equal(result.answer, native);
+    assert.equal(result.browser_capture.native_markdown, 'COPIED');
+    assert.equal(await page.locator('body[data-copies="1"]').count(), 1);
     assert(result.answer.includes('TEST-123 [2] verificado.'));
     assert(!result.answer.includes('more_horiz'));
     assert(result.answer.includes(diagram));
@@ -351,10 +457,12 @@ async function verifySubmitSelection(page: SmokePage) {
     const historical = await recover();
     assert(historical);
     assert(historical.partial);
+    assert.equal(historical.answer, native);
     assert(historical.answer.includes('TEST-123 [2] verificado.'));
     assert.deepEqual(historical.references, result.references);
     assert.equal(historical.browser_capture.request_attribution, 'OPERATOR_CONFIRMED');
     assert.equal(await recover(async () => false), undefined);
+    assert.equal(await page.locator('body[data-copies="2"]').count(), 1);
     assert.equal(await submitted(), 1);
     await assert.rejects(recover(undefined, 'another'), /browser_target/);
     await assert.rejects(recover(undefined, request.notebookId, request.question + '!'), /browser_turn_correlation/);
@@ -411,7 +519,7 @@ async function verifyGroupedSources(page: SmokePage) {
                     '<button aria-haspopup="menu" aria-expanded="false" onclick="this.dataset.unexpected=1">Menu</button></aside>' +
                     '<div><button aria-expanded="false" onclick="this.dataset.unexpected=1">Outro</button><input type="checkbox"></div>' +
                     '<div class="cover-subtitle-source-count">43 fontes</div>' +
-                    '<div><textarea class="query-box-input" placeholder="Faça uma pergunta ou crie algo"></textarea><span id="selected">43 fontes</span>' +
+                    '<div>' + disabledApps + '<textarea class="query-box-input" placeholder="Faça uma pergunta ou crie algo"></textarea><span id="selected">43 fontes</span>' +
                     '<button class="submit-button" aria-label="Enviar" onclick="this.dataset.submitted=1">Enviar</button></div>',
             );
             await page.locator('aside').evaluate((panel, ids) => {
@@ -692,3 +800,166 @@ async function verifySelection(page: SmokePage) {
     );
     assert.equal(await controls.verify(), 2);
 }
+
+// Exercise the exact NotebookLM control in a synthetic page, without clipboard permissions.
+async function verifyNativeCopy(page: SmokePage) {
+    const button = '<button aria-label="Copiar resposta de modelo para a área de transferência">' +
+        '<mat-icon aria-hidden="true">copy</mat-icon></button>';
+    const pair = '<div class="to-user-container"><div class="message-text-content">' +
+        '<thinking-chain-view>' + button + '</thinking-chain-view>' +
+        '<ol><li>Primeiro</li><li>Segundo<button class="citation-marker">1</button></li></ol>' +
+        '</div>' + button + '</div>';
+    await page.setContent(pair + '<div id="latest">' + pair + '</div>');
+    const answer = page.locator('#latest .to-user-container');
+    const options = { selectors: browserChatDom, timeout: 200, maxBytes: 2048 };
+    const capture = () => answer.evaluate(copyResponseInPage, options);
+    const snap = await answer.evaluate(inspectBrowserAnswer, { selectors: browserChatDom, capture: true });
+    assert.equal(snap.withoutCitations?.trim().split(/\s+/).join(' '), '1. Primeiro 2. Segundo');
+    const fallback = selectBrowserAnswer(snap, { status: 'COPIED', method: 'copy', text: 'Primeiro\nSegundo' });
+    assert.equal(fallback.native, 'MISMATCH');
+    assert.match(fallback.answer, /1\. Primeiro/);
+    assert.match(fallback.answer, /2\. Segundo/);
+    await answer.evaluate((el) => {
+        const data = document.body.dataset;
+        const untouched = () => { data.touched = 'yes'; };
+        const clipboard = { readText: untouched, writeText: untouched, write: untouched };
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: clipboard });
+        document.querySelectorAll('button').forEach(b => { b.onclick = untouched; });
+        const action = el.querySelector<HTMLButtonElement>(':scope > button')!;
+        action.onclick = () => {
+            data.clicks = String(Number(data.clicks ?? '0') + 1);
+            if (data.mode === 'write') {
+                const plain = new Blob(['1. Primeiro\n2. Segundo'], { type: 'text/plain' });
+                void navigator.clipboard.write([{types: ['text/plain'], getType: async () => plain} as unknown as ClipboardItem]);
+            } else if (data.mode !== 'timeout') {
+                void navigator.clipboard.writeText('1. Primeiro\n2. Segundo');
+            }
+        };
+    }, undefined);
+    for (const mode of ['writeText', 'write', 'timeout']) {
+        await answer.evaluate((_, mode) => { document.body.dataset.mode = mode; }, mode);
+        const result = await capture();
+        if (mode === 'timeout') assert.equal(result.status, 'TIMEOUT');
+        else assert.deepEqual(result, { status: 'COPIED', method: mode, text: '1. Primeiro\n2. Segundo' });
+        assert(await answer.evaluate(() => Object.is(navigator.clipboard.writeText, navigator.clipboard.write), undefined));
+    }
+    await answer.evaluate((el, html) => el.insertAdjacentHTML('beforeend', html), button);
+    assert.equal((await capture()).status, 'AMBIGUOUS');
+    assert.equal(await page.locator('body[data-clicks="3"]:not([data-touched])').count(), 1);
+    await answer.evaluate((el) => {
+        el.querySelectorAll(':scope > button').forEach(b => b.remove());
+        el.insertAdjacentHTML('beforeend', '<pre><button aria-label="Copy response">copy</button></pre>');
+    }, undefined);
+    assert.equal((await capture()).status, 'UNAVAILABLE');
+}
+
+test('Chromium DOM: numbered questions, wrapped lists and table rows with citations', async (t) => {
+    const { chromium } = require('playwright') as SmokePlaywright;
+    const browser = await chromium.launch({
+        ...(process.env.SMOKE_CHROMIUM ? { executablePath: process.env.SMOKE_CHROMIUM } : { channel: 'chrome' as const }),
+        headless: true,
+    });
+    try {
+        const page = await browser.newPage();
+        const selectors = browserChatDom;
+        const card = (html: string) => '<div class="from-user-container"><div data-testid="chat-message-text">' +
+            html + '</div></div>';
+        const wrapped = (item: string) => '<labs-tailwind-structural-element-view-v2><paragraph-element-view>' +
+            item + '</paragraph-element-view></labs-tailwind-structural-element-view-v2>';
+        const inspect = (question: string) => page.locator(selectors.turns).evaluateAll(inspectBrowserTranscript, {
+            selectors, question, diagnostics: true,
+        });
+        const matches = async (question: string) => (await inspect(question)).turns[0]?.matchesQuestion;
+        const snapshot = async (html: string) => {
+            await page.setContent('<div class="to-user-container"><div data-testid="chat-message-text">' + html +
+                '</div><button aria-label="Copiar resposta">Copiar</button></div>');
+            return page.locator(selectors.answer).evaluate(inspectBrowserAnswer, { selectors, capture: true });
+        };
+        const citation = '<button class="citation-marker" aria-label="3: Fonte">3</button>';
+        const copied = (text: string) => ({ status: 'COPIED', method: 'copy', text } as const);
+        await t.test('R2 citations require a new visible preview matching one source and the final turn', async () => {
+            const source = '<div class="single-source-container"><span class="source-title">Fonte</span></div>';
+            const trigger = '<button class="citation-marker" aria-haspopup="dialog" panelclass="citation-tooltip-panel" ' +
+                'onmouseenter="document.querySelector(\'#popover\').hidden=false" onclick="document.body.dataset.wrong=1">' +
+                '<span aria-label="3: Fonte">3</span></button>';
+            const popup = '<div hidden id="popover" class="cdk-overlay-pane citation-tooltip-panel">' +
+                '<span class="citation-tooltip-title">Fonte</span><div class="citation-tooltip-text">Passagem.</div></div>';
+            const body = '<div class="to-user-container"><div data-testid="chat-message-text">' +
+                trigger + trigger + '</div></div>' + '<textarea class="query-box-input" ' +
+                'onmouseenter="document.querySelector(\'#popover\').hidden=true"></textarea>';
+            const refs = [{ text: '3', label: '3: Fonte' }, { text: '3', label: '3: Fonte' }];
+            const check = async (html: string) => {
+                await page.setContent('<!doctype html><html><body>' + html + '</body></html>');
+                const result = await inspectCitations(page as Parameters<typeof browserChat>[0] & SmokePage, 0, refs, 1900);
+                assert.equal(await page.locator('body[data-wrong]').count(), 0);
+                return result;
+            };
+            const good = await check(source + body + popup);
+            assert.equal(good.citation_mapping, 'UI_VERIFIED');
+            const covered = '<style>textarea{width:400px;height:40px;position:fixed;left:0;bottom:0}' +
+                '.cover{position:fixed;bottom:0;left:80px;width:240px;height:120px}</style><div class="cover"></div>';
+            assert.equal((await check(source + body + popup + covered)).citation_mapping, 'UI_VERIFIED');
+            assert.equal(good.citations[0]?.passage, 'Passagem.');
+            const changing = body.replaceAll('.hidden=false"', '.hidden=false;' +
+                "setTimeout(() => document.querySelector('.citation-tooltip-text').textContent = 'Final', 35)\"");
+            assert.equal((await check(source + changing + popup)).citations[0]?.passage, 'Final');
+            assert.deepEqual(good.citations[0]?.reference_indices, [0, 1]);
+            assert.equal((await check(source + source + body + popup)).citations[0]?.status, 'AMBIGUOUS');
+            assert.equal((await check(source + body + popup.replace('>Fonte<', '>Outra<'))).citation_mapping, 'PARTIAL');
+            const stale = body.replace('onmouseenter="document.querySelector(\'#popover\').hidden=true"', '');
+            assert.equal((await check(source + stale + popup.replace(' hidden', ''))).citation_mapping, 'PARTIAL');
+        });
+        await t.test('compare the whole question with ordinals, including the continuation of the final item', async () => {
+            const question = 'Investigue.\n1. Fluxo\n2. Regras\n3. Erros\n4. Limites\nCite as fontes.';
+            const html = '<p>Investigue.</p><ol><li>Fluxo</li><li>Regras</li><li>Erros</li>' +
+                '<li>Limites<br>Cite as fontes.</li></ol>';
+            await page.setContent(card(html));
+            const actual = await inspect(question);
+            assert(actual.turns[0]?.matchesQuestion);
+            assert(compareBrowserQuestion(question, actual.latestCandidates).matchesQuestion);
+            for (const other of [
+                question.replace('2.', '5.'), question.replace(/^[1-4]\. /gm, ''),
+                question.replace('Fluxo', 'Fluxos'), question.replace('Regras', 'Fluxo'),
+                question.replace('Cite as fontes.', ''), question.replace('3. Erros\n', ''),
+            ]) assert.equal(await matches(other), false);
+            await page.setContent(card(html.replace('<ol>', '<ol start="2">')));
+            assert.equal(await matches(question), false);
+            await page.setContent(card('<ol reversed>' + wrapped('<li>A<ol start="7"><li>B</li></ol></li>') +
+                wrapped('<li value="5">C</li>') + wrapped('<li>D</li>') + '</ol>'));
+            assert(await matches('3. A\n7. B\n5. C\n4. D'));
+            assert.equal(await matches('4. A\n7. B\n5. C\n4. D'), false);
+        });
+        await t.test('preserve wrapped items, nested list ownership and reference labels', async () => {
+            const html = '<ol>' + wrapped('<li>Regra<ul>' + wrapped('<li>Exceção</li>') + '</ul></li>') +
+                wrapped('<li>Decisão' + citation + '</li>') + '</ol>';
+            const snap = await snapshot(html);
+            assert.equal(snap.withoutCitations?.trim().replace(/\s+/g, ' '), '1. Regra - Exceção 2. Decisão');
+            const md = '1. **Regra**\n   * Exceção\n2. Decisão';
+            const choice = selectBrowserAnswer(snap, copied(md));
+            assert.equal(choice.native, 'COPIED');
+            assert.equal(choice.answer, md);
+            assert.equal(choice.limitations.length, 1);
+            assert.deepEqual(snap.references, [{ text: '3', label: '3: Fonte' }]);
+            for (const bad of [md.replace('1.', '3.'), md.replace('Exceção', 'Outra'), 'Regra Exceção Decisão',
+                '1. Decisão\n2. Regra\n   * Exceção']) {
+                assert.equal(selectBrowserAnswer(snap, copied(bad)).native, 'MISMATCH');
+            }
+            const reverse = await snapshot('<ol reversed>' + wrapped('<li>A</li>') +
+                wrapped('<li value="4">B</li>') + wrapped('<li>C</li>') + '</ol>');
+            assert.equal(reverse.answer.trim().replace(/\s+/g, ' '), '3. A 4. B 3. C');
+        });
+        await t.test('keep the boundary between header and first row when a later cell has a citation', async () => {
+            const header = '<tr><th>Ordem</th><th>Erro lançado</th></tr>';
+            const row = '<tr><td>1. R-91</td><td><code>E-91 | Duração</code>' + citation + '</td></tr>';
+            const md = '| Ordem | Erro lançado |\n| --- | --- |\n| 1. R-91 | `E-91 \\| Duração` |';
+            for (const table of ['<tbody>' + header + row + '</tbody>', '<thead>' + header + '</thead><tbody>' + row + '</tbody>']) {
+                const snap = await snapshot('<table>' + table + '</table>');
+                assert.equal(snap.withoutCitations?.trim().replace(/\s+/g, ' '), 'Ordem Erro lançado 1. R-91 E-91 | Duração');
+                assert.equal(selectBrowserAnswer(snap, copied(md)).native, 'COPIED');
+                assert.equal(selectBrowserAnswer(snap, copied(md.replace('E-91', 'E-92'))).native, 'MISMATCH');
+            }
+        });
+    } finally {
+        await browser.close();
+    }
+});

@@ -31,10 +31,21 @@ function parseSourcePlan(value: unknown): BrowserSourcePlan {
     return { available: plan.available, selected: plan.selected, temporary: plan.temporary };
 }
 
+export const responseLengths = ['default', 'longer', 'shorter'] as const;
+export type ResponseLength = (typeof responseLengths)[number];
+export function isResponseLength(value: unknown): value is ResponseLength {
+    return responseLengths.some((length) => length === value);
+}
+
 export interface ConsultationRequest {
     notebookId: string;
     question: string;
     timeoutSeconds: number;
+    /** Omit to keep the notebook's saved setting. Explicit values persist in NotebookLM. */
+    responseLength?: ResponseLength;
+    /** Query-time permissions. Each omitted permission is off, regardless of the current UI. */
+    webSearch?: boolean;
+    googleDrive?: boolean;
     sourcePlan?: BrowserSourcePlan;
 }
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -62,8 +73,19 @@ export function parseRequest(value: unknown, defaultNotebookId?: string): Consul
     ) {
         throw new Error('timeoutSeconds deve ser um inteiro entre 30 e 600.');
     }
+    const webSearch = input && Object.hasOwn(input, 'webSearch') ? input.webSearch : undefined;
+    const googleDrive = input && Object.hasOwn(input, 'googleDrive') ? input.googleDrive : undefined;
+    if ((webSearch !== undefined && typeof webSearch !== 'boolean') ||
+        (googleDrive !== undefined && typeof googleDrive !== 'boolean'))
+        throw new Error('webSearch e googleDrive devem ser booleanos.');
+    const responseLength = input?.responseLength;
+    if (responseLength !== undefined && !isResponseLength(responseLength))
+        throw new Error('responseLength deve ser default, longer ou shorter.');
     return {
         notebookId,
+        ...(responseLength !== undefined ? { responseLength } : {}),
+        ...(webSearch !== undefined ? { webSearch } : {}),
+        ...(googleDrive !== undefined ? { googleDrive } : {}),
         question: question.trim(),
         timeoutSeconds,
         ...(input?.sourcePlan === undefined ? {} : { sourcePlan: parseSourcePlan(input.sourcePlan) }),

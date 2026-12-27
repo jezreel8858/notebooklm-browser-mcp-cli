@@ -1,7 +1,8 @@
+import type { LengthChange } from './settings.ts';
 import { browserReadiness } from './readiness.ts';
 import os from 'node:os';
 import path from 'node:path';
-import { browserChat, browserPage, checkBrowserNotebook, openBrowser, recoverBrowserTurn, type Page } from './ui.ts';
+import { browserChat, browserPage, checkBrowserNotebook, openBrowser, recoverBrowserTurn, type HistoryClearState, type Page } from './ui.ts';
 import { BrowserFailure, parseBrowserHistory, queryBrowserChat, type BrowserHistoryPolicy } from './core.ts';
 import {
     CONSULTATION_MAX_TRANSPORT_BYTES,
@@ -12,7 +13,7 @@ import {
     type ConsultationRequest,
 } from './contracts.ts';
 export { BrowserFailure } from './core.ts';
-export type { ConsultationRequest, BrowserSourcePlan } from './contracts.ts';
+export type { ConsultationRequest, BrowserSourcePlan, ResponseLength } from './contracts.ts';
 
 export const apiVersion = 1;
 
@@ -22,6 +23,8 @@ export interface Session {
     signal?: AbortSignal;
     headless?: boolean;
     history?: BrowserHistoryPolicy;
+    /** Destructive. CLI and MCP opt in for fresh. Linked plans always require their host callback. */
+    clearHistoryOnFresh?: boolean;
 }
 
 export function defaultHome(): string {
@@ -97,23 +100,42 @@ export async function recover(
 /** The embedding host retains ownership of its journal. Only linked plans can present a live authorization callback. */
 export async function query(input: ConsultationRequest, session: Session = {}, allowClear?: () => boolean) {
     let attempted = false;
+    let historyClear: HistoryClearState | undefined;
+    let length: LengthChange | undefined;
     let restoration: string | undefined;
     try {
         const request = parseRequest(input);
         const history = parseBrowserHistory(session.history);
         const plan = request.sourcePlan;
         if (plan && history !== 'fresh') throw new BrowserFailure('browser_fresh_chat');
+        const start = performance.now();
+        let opened = start;
+        let captured = start;
+        let restored = start;
         const result = await withPage(session, async (page) => {
-            const chat = browserChat(page, request, history, plan ? allowClear : undefined);
+            opened = performance.now();
+            const automatic = !plan && history === 'fresh' && session.clearHistoryOnFresh === true;
+            const chat = browserChat(page, request, history, plan ? allowClear : undefined,
+                automatic ? state => {
+                    session.signal?.throwIfAborted();
+                    historyClear = state;
+                } : undefined,
+                (change) => {
+                    session.signal?.throwIfAborted();
+                    length = change;
+                });
             try {
                 return await queryBrowserChat(chat, request.timeoutSeconds * 1000, undefined, () => {
                     session.signal?.throwIfAborted();
                     attempted = true;
                 });
             } finally {
+                captured = performance.now();
                 restoration = await chat.restoreSources?.();
+                restored = performance.now();
             }
         });
+        const closed = performance.now();
         if (plan && restoration) {
             Object.assign(result.browser_capture, {
                 source_selection: {
@@ -126,14 +148,38 @@ export async function query(input: ConsultationRequest, session: Session = {}, a
             });
             if (restoration === 'CHECK_REQUIRED') result.partial = true;
         }
-        if (Buffer.byteLength(JSON.stringify(result)) >= CONSULTATION_MAX_TRANSPORT_BYTES - 4096)
+        const reply = {
+            ...result,
+            browser_capture: {
+                ...result.browser_capture,
+                timing_ms: {
+                    ...result.browser_capture.timing_ms,
+                    open_browser: Math.round(opened - start),
+                    restore_sources: Math.round(restored - captured),
+                    close_browser: Math.round(closed - restored),
+                    query_total: Math.round(closed - start),
+                },
+                ...(length ? { response_length: length } : {}),
+                external_sources: {
+                    web_search: request.webSearch === true,
+                    google_drive: request.googleDrive === true,
+                    state: 'verified' as const,
+                },
+            },
+            status: 'success' as const,
+        };
+        if (Buffer.byteLength(JSON.stringify(reply)) >= CONSULTATION_MAX_TRANSPORT_BYTES - 4096)
             throw new BrowserFailure('browser_limit');
-        return { ...result, status: 'success' as const };
+        return reply;
     } catch (error) {
+        if (error instanceof BrowserFailure && error.category === 'browser_response_length' && length?.state === 'verified')
+            length = { ...length, state: 'unverified' };
         return {
             status: 'error' as const,
             category: error instanceof BrowserFailure ? error.category : 'browser_ui',
             ...(!attempted ? { before_submit: true } : {}),
+            ...(historyClear ? { history_clear: historyClear } : {}),
+            ...(length ? { response_length: length } : {}),
             ...(restoration === 'CHECK_REQUIRED' ? { check_sources: true } : {}),
         };
     }
@@ -147,6 +193,7 @@ export async function check(id: string, session: Session = {}, sources?: string[
         parseBrowserHistory(session.history),
         sources !== undefined,
         allowClear,
+        session.clearHistoryOnFresh === true,
     );
     return { observation, ...readiness };
 }

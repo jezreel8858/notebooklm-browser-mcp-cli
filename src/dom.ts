@@ -13,15 +13,26 @@ export const browserChatDom = {
     primaryBody: '[data-testid="chat-message-text"]',
     legacyBody: '.message-text-content',
     thinking: 'thinking-chain-view',
+    copyLabel: '^(?:(?:copy|copiar)|copy (?:the )?(?:model )?(?:answer|response)(?: to (?:the )?clipboard)?|copiar (?:a )?resposta(?: d[eo] modelo)?(?: para a área de transferência)?)$',
 };
 
-export function inspectChatLayout(root: HTMLElement, selectors: typeof browserChatDom) {
+export function inspectChatLayout(input: HTMLElement | HTMLElement[], selectors: typeof browserChatDom) {
+    // evaluateAll resolves the current field and reads the layout in one task.
+    // Never choose the first of multiple composers, even if one is hidden.
+    const rootField = Array.isArray(input) ? input[0] : input;
+    if (!rootField || (Array.isArray(input) && input.length !== 1)) throw new Error('Ambiguous composer');
+    let root = rootField;
+    // The history sampler resolves the strict composer locator once. Read layout
+    // and draft in the same browser task without transferring any draft text.
+    const draft = root instanceof HTMLTextAreaElement ? root.value !== '' : undefined;
+    if (draft !== undefined) root = root.ownerDocument.body;
     const turns = Array.from(root.querySelectorAll<HTMLElement>(selectors.turns));
     const bodies = Array.from(root.querySelectorAll<HTMLElement>(selectors.body));
     const unknown = bodies.filter((body) => !body.closest(selectors.turns));
     const structuralClass = (name: string) =>
         name.length <= 96 && /^[a-z][a-z0-9_-]*$/i.test(name) && /user|message|chat|card|content/i.test(name);
     return {
+        ...(draft !== undefined ? { draft_present: draft } : {}),
         user_turns: turns.filter((turn) => turn.matches(selectors.user)).length,
         answers: turns.filter((turn) => turn.matches(selectors.answer)).length,
         legacy_user_containers: root.querySelectorAll('.from-user-container').length,
@@ -78,13 +89,29 @@ export function inspectBrowserTranscript(elements: HTMLElement[], options: Trans
                 candidates.push({ kind: prefix + kind, text: value });
             }
         };
-        add('_visible', root.innerText);
-        add('_text', root.textContent);
         const clone = root.cloneNode(true) as HTMLElement;
         clone
             .querySelectorAll('button, [role="button"], mat-icon, svg, script, style')
             .forEach((node) => node.remove());
-        add('_without_controls', clone.textContent);
+        // A rendered ordered list has no numbers in innerText/textContent. Use the
+        // DOM counters, never the expected question, and don't match a markerless variant.
+        const orderedLists = clone.querySelectorAll('ol');
+        if (!orderedLists.length) {
+            add('_visible', root.innerText);
+            add('_text', root.textContent);
+            add('_without_controls', clone.textContent);
+        }
+        for (const list of orderedLists) {
+            const items = Array.from(list.querySelectorAll('li')).filter(item => item.closest('ol, ul') === list);
+            if (list.type && list.type !== '1') return [];
+            let ordinal = list.reversed && !list.hasAttribute('start') ? items.length : list.start;
+            for (const item of items) {
+                if (item.type && item.type !== '1') return [];
+                if (item.hasAttribute('value')) ordinal = item.value;
+                item.prepend(ordinal + '. ');
+                ordinal += list.reversed ? -1 : 1;
+            }
+        }
         const render = (node: Node, markdown: boolean): string => {
             if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
             if (node.nodeType !== Node.ELEMENT_NODE) return '';
@@ -99,7 +126,7 @@ export function inspectBrowserTranscript(elements: HTMLElement[], options: Trans
             if (markdown && /^(em|i)$/.test(tag)) return '*' + content + '*';
             if (markdown && tag === 'code' && !element.closest('pre')) return '\x60' + content + '\x60';
             if (/^(p|div|section|article|li|ul|ol|pre|blockquote)$/.test(tag)) {
-                const marker = markdown && tag === 'li' && element.parentElement?.tagName === 'UL' ? '- ' : '';
+                const marker = markdown && tag === 'li' && element.closest('ol, ul')?.tagName === 'UL' ? '- ' : '';
                 return '\n' + marker + content + '\n';
             }
             return content;
@@ -177,7 +204,10 @@ export function inspectBrowserAnswer(container: HTMLElement, options: AnswerOpti
     const primary = container.querySelectorAll<HTMLElement>(selectors.primaryBody);
     const bodies = primary.length ? primary : container.querySelectorAll<HTMLElement>(selectors.legacyBody);
     const body = bodies.length === 1 ? bodies[0] : undefined;
+    const copyLabel = new RegExp(selectors.copyLabel, 'i');
     const copy = Array.from(container.querySelectorAll('button')).some((button) => {
+        // Inline citations and code actions cannot be the final response control.
+        if (body?.contains(button)) return false;
         if (button.disabled || button.closest('pre, code, ' + selectors.thinking)) return false;
         if (!button.getClientRects().length) return false;
         const label =
@@ -193,40 +223,69 @@ export function inspectBrowserAnswer(container: HTMLElement, options: AnswerOpti
             button.querySelector('svg')?.getAttribute('data-icon') ??
             ''
         ).trim();
-        const explicit = /^(copy response|copy answer|copiar resposta)$/i.test(label);
+        const explicit = copyLabel.test(label.trim());
         const generic = /^(copy|copiar|copiar texto)$/i.test(label) || /^(content_copy|file_copy|copy)$/i.test(icon);
-        return explicit || (!body?.contains(button) && generic);
+        return explicit || generic;
     });
     const markerSelector = 'button.citation-marker, button[data-citation], button[data-testid="citation-marker"]';
     const isOverflow = (button: HTMLElement) =>
         button.querySelector('mat-icon[aria-hidden="true"]')?.textContent.trim() === 'more_horiz';
     const citations = Array.from(body?.querySelectorAll<HTMLElement>(markerSelector) ?? []).filter(
-        (marker) => !marker.closest(selectors.thinking) && !isOverflow(marker),
+        (marker) => !marker.closest(selectors.thinking + ', [hidden]') && !isOverflow(marker),
     );
-    const finalText = (element: HTMLElement): string => {
+    // CSS list counters are absent from innerText. Keep them in the comparison and DOM fallback.
+    const markers = new Map<Element, string>();
+    for (const list of body?.querySelectorAll('ol, ul') ?? []) {
+        if (list.closest(selectors.thinking)) continue;
+        const ordered = list instanceof HTMLOListElement;
+        // Component wrappers may separate each item from its list. Nested lists
+        // own their own counters, even when multiple wrappers enclose a single li.
+        const items = Array.from(list.querySelectorAll('li')).filter(
+            item => item.closest('ol, ul') === list && !item.closest(selectors.thinking + ', [hidden]'),
+        );
+        let ordinal = ordered && list.reversed && !list.hasAttribute('start') ? items.length : ordered ? list.start : 1;
+        for (const item of items) {
+            if (item.hasAttribute('value')) ordinal = item.value;
+            markers.set(item, ordered ? ordinal + '. ' : '- ');
+            ordinal += ordered && list.reversed ? -1 : 1;
+        }
+    }
+    const finalText = (element: HTMLElement, omitCitations = false): string => {
         if (element.matches(selectors.thinking + ', script, style, template, [hidden]')) return '';
         // A superscript button immediately after an issue key, value or symbol
         // must never turn into an extra digit of that identifier.
         if (element.matches(markerSelector)) {
             const text = element.innerText.trim();
-            if (isOverflow(element) || !text) return '';
+            if (omitCitations || isOverflow(element) || !text) return '';
             return /^\d+$/.test(text) ? ' [' + text + ']' : ' ' + text;
         }
-        if (!element.querySelector(selectors.thinking + ', ' + markerSelector)) return element.innerText;
+        // Visit every row when citations force a structured traversal of the
+        // table. Mixing innerText on the header with cell text can fuse rows.
+        if (!element.querySelector(selectors.thinking + ', ' + markerSelector + ', li, tr, td, th')) {
+            return element.innerText;
+        }
         return Array.from(element.childNodes, (node) => {
             if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
             if (!(node instanceof HTMLElement)) return '';
             if (node.matches('br, hr')) return '\n';
-            const text = finalText(node);
+            const text = finalText(node, omitCitations);
+            if (node.matches('td, th')) return text + '\t';
+            if (markers.has(node)) return '\n' + markers.get(node) + text + '\n';
             return text &&
                 node.matches(
-                    'p, div, section, article, h1, h2, h3, h4, h5, h6, li, ul, ol, pre, blockquote, labs-tailwind-structural-element-view-v2',
+                    'p, div, section, article, h1, h2, h3, h4, h5, h6, li, ul, ol, pre, blockquote, table, tr, labs-tailwind-structural-element-view-v2',
                 )
                 ? '\n' + text + '\n'
                 : text;
         }).join('');
     };
     const answer = body ? finalText(body) : '';
+    const tableCells = capture ? Array.from(body?.querySelectorAll('table') ?? [])
+        .filter(table => !table.closest(selectors.thinking + ', [hidden]'))
+        .map(table => Array.from(table.rows, row => Array.from(row.cells, cell => ({
+            text: finalText(cell),
+            plain: finalText(cell, true),
+        })))) : [];
     const code = Array.from(body?.querySelectorAll<HTMLElement>('pre') ?? []).filter(
         (block) => !block.closest(selectors.thinking),
     );
@@ -235,6 +294,7 @@ export function inspectBrowserAnswer(container: HTMLElement, options: AnswerOpti
     const mermaid = /^\s*(sequenceDiagram|flowchart|graph|classDiagram|erDiagram|stateDiagram)\b/;
     return {
         body_present: body !== undefined,
+        busy,
         copy_control: copy,
         final_content_present: answer.trim().length > 0,
         thinking_components: body?.querySelectorAll(selectors.thinking).length ?? 0,
@@ -242,6 +302,8 @@ export function inspectBrowserAnswer(container: HTMLElement, options: AnswerOpti
         mermaid_block_count: codeBlocks.filter((block) => mermaid.test(block)).length,
         citation_marker_count: citations.length,
         answer: capture ? answer : '',
+        ...(capture ? { tableCells } : {}),
+        ...(capture && body && citations.length ? { withoutCitations: finalText(body, true) } : {}),
         codeBlocks: capture ? codeBlocks : [],
         codeDisplayTexts: capture ? code.map((block) => block.innerText) : [],
         references: capture
