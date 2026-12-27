@@ -1,28 +1,44 @@
 name: Browser CLI and MCP
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*.*.*'] # A matriz dessas tags é chamada por publish-npm.yml.
+  pull_request:
+  workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         node: ['22.18.0', '24']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      - run: npm ci --ignore-scripts
+      - run: npm ci --include=optional --ignore-scripts
       - run: npm run typecheck
+      - name: Pacote instalado no Node mínimo (inclui build limpo via prepack)
+        if: matrix.node == '22.18.0' && !inputs.release
+        run: npm run test:package
       - run: npm run build
+        if: matrix.node != '22.18.0' || inputs.release
       - run: npm test
       - run: node dist/cli.js --help
       - run: npm pack --dry-run --ignore-scripts
+        if: matrix.node != '22.18.0' && !inputs.release
       - name: DOM sintético no Chrome
         if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
         run: npm run test:dom
@@ -36,5 +52,5 @@ jobs:
       - name: Desempenho offline de fresh na CLI e no MCP e prévias de citações (H18)
         if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
         run: |
-          npm run test:h18 -- 1 0 fresh-default 250 550 430
+          node test/performance.mjs 1 0 fresh-default 250 550 430
           node test/performance-citations.mjs

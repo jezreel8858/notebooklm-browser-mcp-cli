@@ -47,9 +47,13 @@
         "LICENSE"
     ],
     "scripts": {
-        "build": "tsc -p tsconfig.json",
+        "build": "node scripts/clean.mjs && tsc -p tsconfig.json",
         "typecheck": "tsc -p tsconfig.test.json",
         "prepack": "npm run build",
+        "test:package": "node scripts/release.mjs test",
+        "release:prepare": "node scripts/release.mjs prepare",
+        "release:verify": "node scripts/release.mjs verify",
+        "release:dry-run": "node scripts/release.mjs dry-run",
         "test": "node --test \"test/*.test.ts\"",
         "test:dom": "node --test test/browser.smoke.ts",
         "test:h16": "npm run build && node --test test/response-length.smoke.mjs",
