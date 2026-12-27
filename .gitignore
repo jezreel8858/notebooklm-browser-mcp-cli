@@ -1,5 +1,9 @@
 node_modules/
 dist/
+/release/
+/manifest.json
+/SHA256SUMS
+.npmrc
 *.tgz
 *.log
 .env
