@@ -39,6 +39,7 @@ function scenario(port, history, permissions, start, options = {}) {
         assert.equal(visits, history === 'continue' ? 1 : 2);
         assert.equal(events.includes('delete'), history === 'fresh');
         assert(opens >= 2 + Number(history === 'fresh'));
+        if (options.hydratePanel) assert.equal(opens, 2 + Number(history === 'fresh'));
         const required = expected.flatMap((value, index) => value === start[index] ? [] : [[index, value]]);
         required.sort((a, b) => Number(a[1]) - Number(b[1]));
         assert.deepEqual(changes, required);
@@ -52,6 +53,8 @@ for (const port of ['cli', 'mcp']) {
     scenario(port, 'continue', { webSearch: true, googleDrive: true }, [false, false]);
 }
 scenario('cli', 'continue', {}, [false, false], { label: 'already off' });
+scenario('cli', 'continue', {}, [false, false], { label: 'late switches', hydratePanel: true });
+scenario('mcp', 'fresh', {}, [true, true], { label: 'late switches', hydratePanel: true });
 scenario('mcp', 'continue', { webSearch: false, googleDrive: false }, [true, true]);
 for (const [index, fault] of ['trigger', 'spoof', 'duplicate', 'missing', 'unknown', 'disabled', 'stuck', 'drift'].entries()) {
     const history = ['stuck', 'drift'].includes(fault) ? 'continue' : 'fresh';

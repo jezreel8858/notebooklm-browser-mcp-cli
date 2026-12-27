@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { BrowserFailure } from './core.ts';
 import type { ConsultationRequest } from './contracts.ts';
 import { browserChatDom } from './dom.ts';
@@ -31,6 +32,7 @@ export async function connectedApps(
         return { row, toggle: row.locator(selector), selector, desired: request[key] === true };
     });
     const open = async () => {
+        await trigger.waitFor({ state: 'visible', timeout });
         const [openDialogs, openMenus, safe] = await Promise.all([dialogs.count(), menu.count(), chatControl(trigger)]);
         if (openDialogs || openMenus || !safe) throw fail();
         const scoped = await trigger.evaluate((button, turns) => {
@@ -52,27 +54,44 @@ export async function connectedApps(
                 '[role="alertdialog"], thinking-chain-view, .message-text-content, [data-testid="chat-message-text"]'),
             browserChatDom.turns))) throw fail();
     };
-    const read = async () => {
+    const snapshot = async () => {
         // Read independent controls together. All changes and the subsequent checks stay sequential.
         const [menus, dialogsOpen, expanded, result] = await Promise.all([
             menu.count(), dialogs.count(), trigger.evaluate(el => el.getAttribute('aria-expanded') === 'true'),
             Promise.all(items.map(async ({ row, toggle, desired }) => {
                 const [unique, states] = await Promise.all([
-                    row.evaluateAll(rows => rows.length === 1 &&
-                        rows[0]!.querySelectorAll('.toolset-name').length === 1 &&
-                        rows[0]!.querySelectorAll('[role="switch"]').length === 1),
+                    row.evaluateAll(rows => {
+                        if (!rows.length) return undefined;
+                        if (rows.length > 1 || rows[0]!.querySelectorAll('.toolset-name').length !== 1) return false;
+                        const switches = rows[0]!.querySelectorAll('[role="switch"]').length;
+                        return switches ? switches === 1 : undefined;
+                    }),
                     toggle.evaluateAll(nodes => nodes.map(el => el.getAttribute('aria-checked'))),
                 ]);
+                if (unique === false || states.length > 1) throw fail();
+                if (!unique || !states.length) return undefined;
                 const checked = states[0];
-                if (!unique || states.length !== 1 || (checked !== 'true' && checked !== 'false')) throw fail();
+                if (checked !== 'true' && checked !== 'false') throw fail();
                 const matches = (checked === 'true') === desired;
                 if (!matches && !(await toggle.isEnabled({ timeout }))) throw fail();
                 return matches;
             })),
         ]);
-        if (menus !== 1 || dialogsOpen || !expanded) throw fail();
+        if (menus !== 1 || dialogsOpen) throw fail();
         guard();
-        return result;
+        if (expanded && result.every((value): value is boolean => value !== undefined)) return result;
+        return undefined;
+    };
+    // Material can expose the panel before both rows and aria-expanded are ready.
+    // Only repeat observations. Never replay a click or accept an ambiguous state.
+    const read = async () => {
+        const deadline = performance.now() + timeout;
+        do {
+            const result = await snapshot();
+            if (result) return result;
+            await delay(40);
+        } while (performance.now() < deadline);
+        throw fail();
     };
 
     try {
@@ -100,10 +119,9 @@ export async function connectedApps(
         guard();
         await items[0]!.toggle.press('Escape', { timeout });
         await menu.waitFor({ state: 'hidden', timeout });
-        const [dialogsLeft, closed] = await Promise.all([
-            dialogs.count(), trigger.evaluate(el => el.getAttribute('aria-expanded') === 'false'),
-        ]);
-        if (dialogsLeft || !closed) throw fail();
+        await page.locator(triggerSelector + '[aria-expanded="false"]').waitFor({ state: 'visible', timeout });
+        const [dialogsLeft, menusLeft, triggers] = await Promise.all([dialogs.count(), menu.count(), trigger.count()]);
+        if (dialogsLeft || menusLeft || triggers !== 1) throw fail();
         guard();
     } catch (error) {
         if (error instanceof BrowserFailure) throw error;

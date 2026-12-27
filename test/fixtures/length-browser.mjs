@@ -66,7 +66,12 @@ function mount({ initial, fault, previous, apps = { start: [true, true] } }) {
     const states = [web, drive].map(row => row.querySelector('[role=switch]'));
     const values = () => states.map(button => button.getAttribute('aria-checked') === 'true');
     log.apps ??= { opens: 0, changes: [], sent: [] };
-    const closePanel = () => { panel.hidden = true; trigger.setAttribute('aria-expanded', 'false'); };
+    const closePanel = () => {
+        panel.hidden = true;
+        const closed = () => trigger.setAttribute('aria-expanded', 'false');
+        if (apps.hydratePanel) setTimeout(closed, 140);
+        else closed();
+    };
     trigger.onclick = () => {
         log.apps.opens++;
         if (!previous && fault === 'replaceDuringProbe') {
@@ -74,8 +79,12 @@ function mount({ initial, fault, previous, apps = { start: [true, true] } }) {
         }
         if (!previous && fault === 'draftDuringProbe') question.value = 'Rascunho';
         if (!previous && fault === 'sourceDuringProbe') el('.single-source-container input').checked = false;
-        trigger.setAttribute('aria-expanded', 'true');
         panel.hidden = false;
+        if (apps.hydratePanel) {
+            drive.remove();
+            setTimeout(() => trigger.setAttribute('aria-expanded', 'true'), 80);
+            setTimeout(() => web.after(drive), 180);
+        } else trigger.setAttribute('aria-expanded', 'true');
     };
     panel.onkeydown = e => { if (e.key === 'Escape') closePanel(); };
     panel.querySelector('a').onclick = e => { e.preventDefault(); record('wrong'); };
