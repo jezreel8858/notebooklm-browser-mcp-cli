@@ -49,13 +49,45 @@ for (const port of ['cli', 'mcp']) {
             assert.equal(report.restoration, mode === 'current' ? 'UNCHANGED' : 'RESTORED');
             assert.deepEqual(observed.sentSources, expected);
             assert.deepEqual(observed.checked, active);
+            assert.equal(observed.verificationAttempts, mode === 'current' ? 0 : 1);
+            if (mode !== 'current') {
+                assert.deepEqual(observed.persisted, active);
+                assert.deepEqual(observed.verificationEvents, []);
+            }
             assert.equal(observed.submits.length, 1);
             assert.equal(observed.visits, history === 'fresh' ? 2 : 1);
             assert.equal(observed.events.includes('delete'), history === 'fresh');
             assert.equal(observed.events.some(s => s.startsWith('toggle:')), mode !== 'current');
         });
     }
+    test(port + ' keeps the answer but flags a different saved selection of equal size', async t => {
+        const persisted = ['b', 'c'];
+        const { result, observed } = await exercise(t, {
+            port, sources: { ...sources, persisted }, history: 'continue', permissions: selected,
+        });
+        assert.equal(result.status, 'success');
+        assert.equal(result.partial, true);
+        assert.match(result.answer, /Resposta local/);
+        assert.equal(result.browser_capture.source_selection.restoration, 'CHECK_REQUIRED');
+        assert.deepEqual(observed.checked, active);
+        assert.deepEqual(observed.persisted, persisted);
+        assert.deepEqual(observed.verificationEvents, []);
+        assert.equal(observed.submits.length, 1);
+    });
 }
+
+test('a failed independent read flags the selection even on a pre-submit error', async t => {
+    const { result, observed } = await exercise(t, {
+        port: 'cli', sources: { ...sources, verifyUnavailable: true }, history: 'continue',
+        permissions: { sourceMode: 'all' }, apps: { start: [true, true], fault: 'stuck' },
+    });
+    assert.equal(result.category, 'browser_external_sources');
+    assert.equal(result.before_submit, true);
+    assert.equal(result.check_sources, true);
+    assert.deepEqual(observed.checked, active);
+    assert.equal(observed.verificationAttempts, 1);
+    assert.deepEqual(observed.submits, []);
+});
 
 for (const [port, permissions, options, category] of [
     ['cli', { sourceMode: 'selected', sourceNames: ['Guia'] }, {}, 'browser_source_ambiguous'],
@@ -75,6 +107,7 @@ for (const [port, permissions, options, category] of [
         assert.deepEqual(observed.submits, []);
         if (options.drift) {
             assert.equal(result.check_sources, true);
+            assert.equal(observed.verificationAttempts, 0);
             assert.deepEqual(observed.checked, options.drift);
         } else if (options.reload) {
             assert.equal(result.history_clear, 'verified_empty');

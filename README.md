@@ -130,7 +130,9 @@ Argumentos equivalentes para a primeira pergunta em `notebook_query`.
 }
 ```
 
-Com modo explícito, o diagnóstico mostra a seleção observada em `observation.selected_sources` e a prevista em `observation.source_request.requested_ids`, sem aplicar mudanças. A consulta resolve os seletores novamente, verifica os IDs antes de enviar e tenta restaurar a seleção original ao terminar, inclusive após falha. Em `browser_capture.source_selection`, confira `mode`, `selected_ids` e `restoration` (`UNCHANGED`, `RESTORED` ou `CHECK_REQUIRED`). Se aparecer `CHECK_REQUIRED` ou `check_sources: true`, confira as caixas na interface. Evite mudar as fontes durante uma operação.
+Com modo explícito, o diagnóstico mostra a seleção observada em `observation.selected_sources` e a prevista em `observation.source_request.requested_ids`, sem aplicar mudanças. A consulta resolve os seletores novamente, verifica os IDs antes de enviar e tenta restaurar a seleção original ao terminar, inclusive após falha. Evite mudar as fontes durante uma operação.
+
+Em `browser_capture.source_selection`, confira `mode`, `selected_ids` e `restoration`. O estado `UNCHANGED` indica que a consulta não precisou mudar as caixas. Quando a seleção muda, o adaptador mantém a aba original aberta e confere o inventário e a seleção em uma segunda aba do mesmo perfil antes de informar `RESTORED`. Essa leitura pode levar alguns segundos e não envia outra pergunta. Se a confirmação falhar, uma resposta já obtida vem com `partial: true` e `CHECK_REQUIRED`. Em caso de erro, procure `check_sources: true`. Confira as caixas com a listagem ou na interface antes de prosseguir.
 
 **A seleção não muda a política de histórico.** Em `continue`, mensagens anteriores ainda podem conter informações de outras fontes. Em `fresh`, a exclusão do histórico pode ocorrer mesmo se uma falha posterior impedir o envio. Confira `history_clear` antes de repetir. Web e Drive têm controles independentes.
 

@@ -273,7 +273,31 @@ chromium.launchPersistentContext = async (directory, options) => {
         page.on('pageerror', error => errors.push(error.message));
         let documentReady;
         let wrong = false;
+        let verification;
+        let verificationAttempts = 0;
         const local = {
+            context: () => ({
+                async newPage() {
+                    assert.equal(++verificationAttempts, 1);
+                    const { sources } = fixture;
+                    if (sources.verifyUnavailable) throw new Error('Cannot open verification tab');
+                    const tab = await context.newPage();
+                    verification = tab;
+                    tab.on('pageerror', error => errors.push(error.message));
+                    return {
+                        url: () => target,
+                        locator: tab.locator.bind(tab),
+                        getByRole: tab.getByRole.bind(tab),
+                        async goto(address) {
+                            assert.equal(address, target);
+                            assert(!page.isClosed());
+                            const active = sources.persisted ?? await page.evaluate(() => window.log.checked);
+                            await tab.setContent(html);
+                            await tab.evaluate(mount, { ...fixture, sources: { ...sources, active } });
+                        },
+                    };
+                },
+            }),
             async waitForLoadState(state) {
                 assert.equal(state, 'domcontentloaded');
                 await documentReady;
@@ -326,6 +350,12 @@ chromium.launchPersistentContext = async (directory, options) => {
             async close() {
                 try {
                     const data = await page.evaluate(() => window.log);
+                    if (fixture.sources) data.verificationAttempts = verificationAttempts;
+                    if (verification) {
+                        const saved = await verification.evaluate(() => window.log);
+                        data.persisted = saved.checked;
+                        data.verificationEvents = saved.events;
+                    }
                     if (data.probe) Object.assign(data.probe, {
                         launchMs: Math.round(opened - start), activeMs: Math.round(performance.now() - opened),
                     });

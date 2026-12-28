@@ -63,6 +63,7 @@ interface Locator extends GroupMaster {
 }
 
 export interface Page {
+    context?(): Pick<BrowserContext, 'newPage'>;
     mouse?: { move(x: number, y: number): Promise<void> };
     waitForFunction?(
         fn: (selector: string) => boolean, selector: string, options: { polling: number; timeout: number },
@@ -753,14 +754,26 @@ async function resolveSources(page: Page, notebookId: string, choice: SourceChoi
     };
     checkEnabled(disabled);
     const snapshot = new Map(sources.map(source => [source.id, source]));
+    const verifySnapshot = (entries: typeof sources) => {
+        if (entries.length !== snapshot.size ||
+            entries.some(source => !isDeepStrictEqual(source, snapshot.get(source.id))))
+            throw new BrowserFailure('browser_sources_changed');
+    };
     const verifyOriginal = async () => {
         const current = await readInventory(page, notebookId);
         checkEnabled(current.disabled);
-        if (current.sources.length !== snapshot.size ||
-            current.sources.some(source => !isDeepStrictEqual(source, snapshot.get(source.id))))
-            throw new BrowserFailure('browser_sources_changed');
+        verifySnapshot(current.sources);
     };
-    return { plan, original, observed, verifyOriginal };
+    const verifyPersisted = async () => {
+        // The original tab can show the restored checkboxes before NotebookLM saves them.
+        // Keep it alive while an independent document reads the notebook in the same profile.
+        checkTarget(page, notebookId);
+        if (!page.context) throw new BrowserFailure('browser_sources_restore');
+        const entries = await listBrowserSources(await page.context().newPage(), notebookId);
+        checkTarget(page, notebookId);
+        verifySnapshot(entries);
+    };
+    return { plan, original, observed, verifyOriginal, verifyPersisted };
 }
 
 async function linkedSources(page: Page, notebookId: string, expected: string[]) {
@@ -1194,6 +1207,7 @@ export function browserChat(
     if (automatic && (historyPolicy !== 'fresh' || request.sourcePlan)) throw new BrowserFailure('browser_fresh_chat');
     if (request.sourcePlan && historyPolicy !== 'fresh') throw new BrowserFailure('browser_fresh_chat');
     let plan = request.sourcePlan;
+    let resolved: Awaited<ReturnType<typeof resolveSources>> | undefined;
     let controls: ReturnType<typeof sourceControls> | undefined;
     const question = page.locator(ui.question);
     let preparedSourceCount = 0;
@@ -1224,7 +1238,20 @@ export function browserChat(
         navigation,
         historySamples,
         get resolvedPlan() { return plan; },
-        ...(plan || choice ? { restoreSources: async () => controls ? controls.restore() : 'UNCHANGED' } : {}),
+        ...(plan || choice ? {
+            async restoreSources() {
+                const status = controls ? await controls.restore() : 'UNCHANGED';
+                if (status === 'RESTORED' && resolved) {
+                    try {
+                        await resolved.verifyPersisted();
+                    } catch {
+                        // Never reapply a selection or resubmit on a mismatch or a failed read.
+                        return 'CHECK_REQUIRED';
+                    }
+                }
+                return status;
+            },
+        } : {}),
         async prepare() {
             const start = performance.now();
             let boundary = 0;
@@ -1237,7 +1264,7 @@ export function browserChat(
             mark('navigate');
             // Resolve before saving settings or clearing history. A user selector never becomes
             // a linked SDK request and cannot grant permission to clear anything.
-            const resolved = choice ? await resolveSources(page, request.notebookId, choice) : undefined;
+            resolved = choice ? await resolveSources(page, request.notebookId, choice) : undefined;
             const prepared = await historyBaseline(page, question, historyPolicy, request, mark, navigation,
                 historySamples, allowClear, automatic, trackLength, resolved?.verifyOriginal);
             ({ baseline, cleared, route, removal } = prepared);
