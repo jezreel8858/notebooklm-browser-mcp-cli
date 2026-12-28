@@ -44,11 +44,12 @@ jobs:
       - name: DOM sintético no Chrome
         if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
         run: npm run test:dom
-      - name: Preparação, tamanho da resposta e apps conectados em Chrome offline (H16 e H17)
+      - name: Preparação, fontes, tamanho da resposta e apps conectados em Chrome offline
         if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
         run: >-
           node --test --test-concurrency=2
           test/preparation.smoke.mjs
+          test/sources.smoke.mjs
           test/response-length.smoke.mjs
           test/connected-apps.smoke.mjs
       - name: Desempenho offline de fresh na CLI e no MCP e prévias de citações (H18)
