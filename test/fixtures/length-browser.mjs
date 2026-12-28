@@ -1,4 +1,4 @@
-// H16–H18 only. Loaded by --import in a disposable CLI or MCP process, never by the product.
+// Loaded by --import in a disposable CLI or MCP process, never by the product.
 import assert from 'node:assert/strict';
 import { appTrigger, appsMenu } from './apps.ts';
 import fs from 'node:fs';
@@ -54,12 +54,50 @@ const html = `<!doctype html><html lang="pt-BR"><meta charset="utf-8">
 <div>${appTrigger}<span>1 fonte</span><textarea class="query-box-input" placeholder="Faça uma pergunta ou crie algo"></textarea>
 <button class="submit-button" aria-label="Enviar">Enviar</button></div>${appsMenu}</html>`;
 
-function mount({ initial, fault, previous, apps = { start: [true, true] } }) {
+function mount({ initial, fault, previous, sources, apps = { start: [true, true] } }) {
     const el = selector => document.querySelector(selector);
     const log = window.log = previous ?? { saved: initial, events: [], submits: [] };
     if (apps.modelMs !== undefined) log.probe ??= { mountedAt: performance.now() };
     const record = event => log.events.push(event);
     const menu = el('#actions'), settings = el('#settings'), question = el('textarea');
+    if (sources) {
+        const panel = document.createElement('aside');
+        el('.single-source-container').replaceWith(panel);
+        const active = previous && sources.reload ? sources.reload : sources.active;
+        el('.cover-subtitle-source-count').textContent = sources.items.length + ' fontes';
+        const master = document.createElement('input');
+        master.type = 'checkbox';
+        master.setAttribute('aria-label', 'Selecionar todas as fontes');
+        master.onclick = () => record('wrong');
+        panel.append(master);
+        const update = () => {
+            log.checked = [...panel.querySelectorAll('div input:checked')].map(box => box.parentElement.dataset.sourceId);
+            master.checked = log.checked.length > 0 && log.checked.length === sources.items.length;
+            master.indeterminate = log.checked.length > 0 && !master.checked;
+            question.parentElement.querySelector(':scope > span').textContent = log.checked.length + ' fontes';
+        };
+        for (const [id, name] of sources.items) {
+            const row = document.createElement('div');
+            row.className = 'single-source-container';
+            row.dataset.sourceId = id;
+            const title = document.createElement('span');
+            title.className = 'source-title';
+            title.textContent = name;
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.checked = active.includes(id);
+            box.disabled = sources.disabled?.includes(id) ?? false;
+            box.onchange = () => { record('toggle:' + id); update(); };
+            row.append(title, box);
+            panel.append(row);
+        }
+        update();
+        if (sources.drift) question.addEventListener('input', () => {
+            for (const box of panel.querySelectorAll('div input'))
+                box.checked = sources.drift.includes(box.parentElement.dataset.sourceId);
+            update();
+        });
+    }
     const trigger = el('button[aria-label="Abrir o menu de apps conectados"]');
     const panel = el('.toolsets-menu-content');
     const web = panel.children[0], drive = panel.children[1];
@@ -196,6 +234,7 @@ function mount({ initial, fault, previous, apps = { start: [true, true] } }) {
     }
     question.oninput = () => record('fill');
     el('.submit-button').onclick = () => {
+        if (sources) log.sentSources = [...log.checked];
         log.apps.sent.push(values());
         log.submits.push({ length: log.saved, text: question.value, prior: document.querySelectorAll('section').length });
         record('send');

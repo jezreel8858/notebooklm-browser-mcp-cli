@@ -1,13 +1,13 @@
 import { connectedApps } from './connected-apps.ts';
 import { chatControl, notebookSettings, syncResponseLength, visibleDialogs, type TrackLength } from './settings.ts';
-import { sourceControls, sourceIdentityCheck } from './sources.ts';
+import { resolveSourcePlan, sourceControls, sourceIdentityCheck, sourceInventory } from './sources.ts';
 import { sourceGroups, sourceRows, type GroupMaster } from './groups.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { CONSULTATION_MAX_TRANSPORT_BYTES, type ConsultationRequest } from './contracts.ts';
+import { CONSULTATION_MAX_TRANSPORT_BYTES, type ConsultationRequest, type SourceChoice } from './contracts.ts';
 import { acquireLock, browserEnvironment, hasErrorCode } from './runtime.ts';
 
 import {
@@ -330,6 +330,7 @@ async function clearHistory(
     allowed?: () => boolean,
     automatic?: TrackClear,
     prechecked?: { bodies: Awaited<ReturnType<typeof historyContent>>; count: number },
+    verifyOriginal?: () => Promise<void>,
 ) {
     const { notebookId, sourcePlan } = request;
     const fail = () => new BrowserFailure('browser_fresh_chat');
@@ -337,7 +338,7 @@ async function clearHistory(
         baseline.userTurns !== baseline.answers || !baseline.answers) throw fail();
     const before = await historyContent(page);
     if (prechecked && !isDeepStrictEqual(prechecked.bodies, before)) throw new BrowserFailure('browser_history_changed');
-    const sourceCount = automatic ? prechecked?.count ?? await selectedSourceCount(page) : undefined;
+    const sourceCount = automatic && !verifyOriginal ? prechecked?.count ?? await selectedSourceCount(page) : undefined;
     const trigger = page.locator(ui.notebookSettings);
     // Material can wrap one inner dialog in a mat-dialog-container with the same role.
     const dialogs = page.locator(ui.dialog);
@@ -347,6 +348,7 @@ async function clearHistory(
             '[data-source-id], thinking-chain-view, [data-testid="chat-message-text"], .message-text-content'),
             browserChatDom.turns);
     const verify = async () => {
+        await verifyOriginal?.();
         // Only independent reads overlap. The transcript and target remain the
         // final checks before each irreversible action.
         const [current, idle, last, selection] = await Promise.all([
@@ -534,6 +536,7 @@ async function historyBaseline(
     allowed?: () => boolean,
     automatic?: TrackClear,
     trackLength?: TrackLength,
+    verifyOriginal?: () => Promise<void>,
 ) {
     let cleared = false;
     let removal: { clearedUserTurns: number; clearedAnswers: number; confirmationObserved: boolean;
@@ -546,7 +549,7 @@ async function historyBaseline(
     // Only the standalone destructive path can benefit. Never change settings, sources,
     // the transcript or the prompt until all three history observations have settled.
     const probe = async (state: BrowserHistoryObservation) => {
-        if (!automatic || request.responseLength || checked || !state.answers || state.answers !== state.userTurns) return;
+        if (!automatic || verifyOriginal || request.responseLength || checked || !state.answers || state.answers !== state.userTurns) return;
         guard();
         const [idle, last, bodies] = await Promise.all([
             composerIdle(question), inspectAnswer(page.locator(ui.answers).nth(state.answers - 1), false),
@@ -582,7 +585,9 @@ async function historyBaseline(
         if (!checked) await connectedApps(page, request, 'probe', guard);
     }
     if (request.responseLength) {
-        if (request.sourcePlan) {
+        if (verifyOriginal) {
+            await verifyOriginal();
+        } else if (request.sourcePlan) {
             const inventory = await linkedSources(page, request.notebookId, request.sourcePlan.available);
             if (!inventory.identity.matched) throw new BrowserFailure('browser_sources');
         } else {
@@ -590,6 +595,7 @@ async function historyBaseline(
         }
         const before = await historyContent(page);
         await syncResponseLength(page, request.responseLength, guard, trackLength);
+        await verifyOriginal?.();
         const after = await observeHistory(question);
         if (after.draftPresent) throw new BrowserFailure('browser_draft_present');
         if (!sameTurnCounts(baseline, after) || !isDeepStrictEqual(before, await historyContent(page)))
@@ -602,7 +608,7 @@ async function historyBaseline(
         route = 'new_chat';
         if (automatic || !(await selectFreshChat(page, request.notebookId, question, baseline))) {
             route = automatic ? 'clear_history' : 'authorized_clear';
-            const result = await clearHistory(page, question, request, baseline, allowed, automatic, checked);
+            const result = await clearHistory(page, question, request, baseline, allowed, automatic, checked, verifyOriginal);
             mark('clear_history');
             if (automatic) {
                 priorSourceCount = result.sourceCount;
@@ -625,7 +631,7 @@ async function historyBaseline(
         }
         mark('reload');
         baseline = await stableHistory(page, question, false, 'initial', async state => {
-            if (removal && !request.responseLength && !state.userTurns && !state.answers && !reloadedSources) {
+            if (removal && !verifyOriginal && !request.responseLength && !state.userTurns && !state.answers && !reloadedSources) {
                 guard();
                 reloadedSources = await selectedSourceCount(page);
             }
@@ -723,6 +729,38 @@ function notebookGroups(page: Page, notebookId: string) {
     return sourceGroups(page.getByRole('checkbox', { name: ui.allSources, includeHidden: true }), () =>
         checkTarget(page, notebookId),
     );
+}
+
+function readInventory(page: Page, notebookId: string) {
+    return sourceInventory(
+        page.locator(ui.sources), () => observeSources(page), notebookGroups(page, notebookId),
+        () => checkTarget(page, notebookId),
+    );
+}
+
+export async function listBrowserSources(page: Page, notebookId: string) {
+    await navigateNotebook(page, page.locator(ui.question), notebookId, {}, 'open');
+    return (await readInventory(page, notebookId)).sources;
+}
+
+async function resolveSources(page: Page, notebookId: string, choice: SourceChoice) {
+    const { sources, observed, disabled } = await readInventory(page, notebookId);
+    const plan = resolveSourcePlan(sources, choice);
+    const original = sources.filter(source => source.selected).map(source => source.id);
+    const checkEnabled = (ids: string[]) => {
+        if (ids.some(id => original.includes(id) !== plan.selected.includes(id)))
+            throw new BrowserFailure('browser_sources_disabled');
+    };
+    checkEnabled(disabled);
+    const snapshot = new Map(sources.map(source => [source.id, source]));
+    const verifyOriginal = async () => {
+        const current = await readInventory(page, notebookId);
+        checkEnabled(current.disabled);
+        if (current.sources.length !== snapshot.size ||
+            current.sources.some(source => !isDeepStrictEqual(source, snapshot.get(source.id))))
+            throw new BrowserFailure('browser_sources_changed');
+    };
+    return { plan, original, observed, verifyOriginal };
 }
 
 async function linkedSources(page: Page, notebookId: string, expected: string[]) {
@@ -1054,6 +1092,7 @@ export async function checkBrowserNotebook(
     historyPolicy: BrowserHistoryPolicy,
     expectedQuestion?: string,
     expectedSources?: string[],
+    choice?: SourceChoice,
 ) {
     await page.goto('https://notebook.google.com/notebook/' + notebookId, {
         waitUntil: 'domcontentloaded',
@@ -1065,8 +1104,11 @@ export async function checkBrowserNotebook(
     // A linked check needs the inventory, even when the user has only a subset checked.
     const linked = expectedSources ? await linkedSources(page, notebookId, expectedSources) : undefined;
     const identity = linked?.identity;
+    const resolved = choice ? await resolveSources(page, notebookId, choice) : undefined;
     const [sourceDiagnostics, settled] = await Promise.all([
-        linked?.selection ?? sourceSelection(page),
+        resolved
+            ? { ...resolved.observed, selected_sources: resolved.original.length, reason: 'verified_inventory' }
+            : linked?.selection ?? sourceSelection(page),
         stableHistory(page, question, expectedQuestion !== undefined),
     ]);
     checkTarget(page, notebookId);
@@ -1111,6 +1153,9 @@ export async function checkBrowserNotebook(
         composer,
         selected_sources: sourceDiagnostics.selected_sources,
         source_selection: sourceDiagnostics,
+        ...(resolved && choice ? { source_request: {
+            mode: choice.sourceMode, requested_ids: resolved.plan.selected, requested_count: resolved.plan.selected.length,
+        } } : {}),
         ...(identity ? { source_identity: identity } : {}),
         fresh_chat_control: await chatControl(newChat),
         clear_history_control: (await page.locator(ui.notebookSettings).count()) === 1,
@@ -1143,18 +1188,13 @@ export function browserChat(
     allowClear?: () => boolean,
     automatic?: TrackClear,
     trackLength?: TrackLength,
-): BrowserChat {
+    choice?: SourceChoice,
+): BrowserChat & { readonly resolvedPlan: ConsultationRequest['sourcePlan'] } {
+    if (choice && request.sourcePlan) throw new BrowserFailure('browser_sources');
     if (automatic && (historyPolicy !== 'fresh' || request.sourcePlan)) throw new BrowserFailure('browser_fresh_chat');
     if (request.sourcePlan && historyPolicy !== 'fresh') throw new BrowserFailure('browser_fresh_chat');
-    const controls = request.sourcePlan
-        ? sourceControls(
-              page.locator(ui.sources),
-              request.sourcePlan,
-              () => checkTarget(page, request.notebookId),
-              () => observeSources(page),
-              notebookGroups(page, request.notebookId),
-          )
-        : undefined;
+    let plan = request.sourcePlan;
+    let controls: ReturnType<typeof sourceControls> | undefined;
     const question = page.locator(ui.question);
     let preparedSourceCount = 0;
     let removal: Awaited<ReturnType<typeof historyBaseline>>['removal'];
@@ -1183,7 +1223,8 @@ export function browserChat(
         preparation,
         navigation,
         historySamples,
-        ...(controls ? { restoreSources: controls.restore } : {}),
+        get resolvedPlan() { return plan; },
+        ...(plan || choice ? { restoreSources: async () => controls ? controls.restore() : 'UNCHANGED' } : {}),
         async prepare() {
             const start = performance.now();
             let boundary = 0;
@@ -1194,8 +1235,20 @@ export function browserChat(
             };
             await navigateNotebook(page, question, request.notebookId, navigation, 'open');
             mark('navigate');
-            const prepared = await historyBaseline(page, question, historyPolicy, request, mark, navigation, historySamples, allowClear, automatic, trackLength);
+            // Resolve before saving settings or clearing history. A user selector never becomes
+            // a linked SDK request and cannot grant permission to clear anything.
+            const resolved = choice ? await resolveSources(page, request.notebookId, choice) : undefined;
+            const prepared = await historyBaseline(page, question, historyPolicy, request, mark, navigation,
+                historySamples, allowClear, automatic, trackLength, resolved?.verifyOriginal);
             ({ baseline, cleared, route, removal } = prepared);
+            if (resolved) {
+                if (cleared) await resolved.verifyOriginal();
+                plan = resolved.plan;
+            }
+            if (plan) controls = sourceControls(
+                page.locator(ui.sources), plan, () => checkTarget(page, request.notebookId),
+                () => observeSources(page), notebookGroups(page, request.notebookId), resolved?.original,
+            );
             if (prepared.reloadedSources !== undefined) {
                 preparedSourceCount = prepared.reloadedSources;
                 if (verifyBrowserSources(await observeSources(page)).selected_sources !== preparedSourceCount)

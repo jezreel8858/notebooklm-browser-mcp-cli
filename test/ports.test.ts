@@ -11,6 +11,7 @@ import { server } from '../src/server.ts';
 import { acquireLock, browserEnvironment } from '../src/runtime.ts';
 import { parseRequest } from '../src/contracts.ts';
 import { query, inspect } from '../src/index.ts';
+import { resolveSourcePlan } from '../src/sources.ts';
 
 const id = '11111111-2222-3333-4444-555555555555';
 const link = 'https://notebook.google.com/notebook/' + id;
@@ -104,15 +105,24 @@ async function connect(t: test.TestContext, rpc: ReturnType<typeof server>) {
     return client;
 }
 
-test('MCP advertises two tools and rejects unauthorized targets and extra actions', async (t) => {
+test('MCP advertises three tools and rejects unauthorized targets and extra actions', async (t) => {
     const client = await connect(t, server(new Set()));
     const list = await client.listTools();
     assert.deepEqual(
         list.tools.map((t) => t.name),
-        ['notebook_check', 'notebook_query'],
+        ['notebook_sources', 'notebook_check', 'notebook_query'],
     );
     const check = list.tools.find(t => t.name === 'notebook_check')!;
     const query = list.tools.find(t => t.name === 'notebook_query')!;
+    const sources = list.tools.find(t => t.name === 'notebook_sources')!;
+    assert.equal(sources.annotations?.readOnlyHint, true);
+    assert.deepEqual(Object.keys(sources.inputSchema.properties!), ['notebookId']);
+    for (const tool of [check, query]) {
+        assert.deepEqual((tool.inputSchema.properties?.sourceMode as { enum: unknown }).enum, ['all', 'selected', 'current']);
+        assert(!tool.inputSchema.required?.includes('sourceMode'));
+    }
+    const denied = await client.callTool({ name: sources.name, arguments: { notebookId: id } });
+    assert.deepEqual(denied.structuredContent, { status: 'error', category: 'notebook_not_allowed', before_submit: true });
     assert.equal(check.annotations?.readOnlyHint, true);
     assert.equal(query.annotations?.destructiveHint, true);
     assert.match(query.description!, /exclui o histórico/);
@@ -125,6 +135,66 @@ test('MCP advertises two tools and rejects unauthorized targets and extra action
     });
     const extra = await client.callTool({ ...params, arguments: { ...params.arguments, allowClear: true } });
     assert.equal(extra.isError, true);
+});
+
+test('sources are resolved by stable ID or exact unique title, never by position or substring', () => {
+    const sources = [
+        { id: 'one', name: 'Ação', selected: false },
+        { id: 'two', name: 'Guia', selected: true },
+        { id: 'three', name: 'Guia', selected: false },
+        { id: 'four', name: null, selected: true },
+    ];
+    assert.deepEqual(resolveSourcePlan(sources, { sourceMode: 'all' }).selected, ['one', 'two', 'three', 'four']);
+    assert.deepEqual(resolveSourcePlan(sources, { sourceMode: 'current' }).selected, ['two', 'four']);
+    const selected = (sourceNames: string[], sourceIds?: string[]) =>
+        resolveSourcePlan(sources, { sourceMode: 'selected', sourceNames, ...(sourceIds ? { sourceIds } : {}) });
+    assert.deepEqual(selected(['Ação'], ['three']).selected, ['three', 'one']);
+    assert.throws(() => selected(['Guia']), /browser_source_ambiguous/);
+    assert.throws(() => selected(['Aç']), /browser_source_not_found/);
+    assert.throws(() => selected(['ação']), /browser_source_not_found/);
+    assert.throws(() => selected([], ['absent']), /browser_source_not_found/);
+    assert.throws(() => selected(['Ação'], ['one']), /browser_source_duplicate/);
+    assert.throws(() => resolveSourcePlan(sources.slice(0, 1), { sourceMode: 'current' }), /browser_sources_empty/);
+});
+
+test('invalid selectors fail before the browser and never grant access to linked SDK plans', async t => {
+    const client = await connect(t, server(allowed));
+    for (const options of [
+        { sourceMode: 'other' }, { sourceNames: ['A'] }, { sourceMode: 'selected' },
+        { sourceMode: 'current', sourceIds: ['one'] }, { sourceMode: 'all', sourceNames: [] },
+        { sourceMode: 'selected', sourceIds: ['bad id'] }, { sourceMode: 'selected', sourceIds: ['one', 'one'] },
+        { sourceMode: 'selected', sourceNames: [' '] }, { sourceMode: 'selected', sourceNames: ['a', 'a'] },
+        { sourceMode: 'selected', sourceNames: ['x'.repeat(513)] }, { sourceMode: 'selected', sourceIds: 'one' },
+        { sourceMode: 'selected', sourceIds: Array.from({ length: 1201 }, (_, i) => String(i)) },
+    ]) {
+        await assert.rejects(run('query', { ...params.arguments, ...options }, allowed), InvalidInput);
+        await assert.rejects(run('check', { notebookId: id, ...options }, allowed), InvalidInput);
+        const response = await client.callTool({ ...params, arguments: { ...params.arguments, ...options } });
+        assert.equal(response.isError, true);
+    }
+    for (const patch of [{ history: 'fresh' }, { sourceMode: 'all' }, { question: 'x' }, { sourcePlan: {} }]) {
+        const args = { notebookId: id, ...patch };
+        await assert.rejects(run('sources', args, allowed), InvalidInput);
+        assert.equal((await client.callTool({ name: 'notebook_sources', arguments: args })).isError, true);
+    }
+    const sourcePlan = { available: ['a'], selected: ['a'], temporary: [] };
+    assert.deepEqual(await query({ ...params.arguments, timeoutSeconds: 30, sourcePlan }, { sourceMode: 'all' }),
+        { status: 'error', category: 'browser_sources', before_submit: true });
+    await assert.rejects(inspect(id, { sourceMode: 'current' }, ['a']), /browser_sources/);
+});
+
+test('CLI rejects malformed source choices without echoing selectors', () => {
+    for (const args of [
+        ['sources', id, '--continue'], ['query', id, '--source-name', 'sensitive'],
+        ['query', id, '--source-mode', 'all', '--source-mode', 'current'],
+        ['query', id, '--source-mode', 'selected', '--source-id'], ['check', id, '--source-mode', 'selected'],
+        ['check', id, '--source-mode', 'current', '--source-name', 'sensitive'],
+    ]) {
+        const call = spawnSync(process.execPath, ['src/cli.ts', ...args], { input: userQuestion, encoding: 'utf8' });
+        assert.equal(call.status, 2);
+        assert.equal(JSON.parse(call.stdout).category, 'invalid_arguments');
+        assert(!call.stderr.includes('sensitive') && !call.stdout.includes('sensitive'));
+    }
 });
 
 test('MCP preserves rendered data and a timeout never causes a second attempt', async (t) => {

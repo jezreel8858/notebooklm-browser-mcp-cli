@@ -13,8 +13,11 @@ const notebookId = '11111111-2222-4333-8444-555555555555';
 export const question = 'Explique a sequência de validação do pedido.';
 export const sizes = ['default', 'longer', 'shorter'];
 
-function cli(env, history, responseLength, failure, permissions, timeout) {
-    const args = ['--import', hook, 'dist/cli.js', 'query', notebookId];
+function cli(env, history, responseLength, failure, permissions, timeout, command) {
+    const args = ['--import', hook, 'dist/cli.js', command, notebookId];
+    if (permissions.sourceMode) args.push('--source-mode', permissions.sourceMode);
+    for (const id of permissions.sourceIds ?? []) args.push('--source-id', id);
+    for (const name of permissions.sourceNames ?? []) args.push('--source-name', name);
     if (history === 'continue') args.push('--continue');
     if (responseLength) args.push('--response-length', responseLength);
     if (permissions.webSearch) args.push('--web-search');
@@ -29,7 +32,7 @@ function cli(env, history, responseLength, failure, permissions, timeout) {
     return body;
 }
 
-async function mcp(env, history, responseLength, failure, permissions, timeout) {
+async function mcp(env, history, responseLength, failure, permissions, timeout, command) {
     const client = new Client({ name: 'h16-offline', version: '1' });
     const transport = new StdioClientTransport({
         command: process.execPath, cwd: root, env, args: ['--import', hook, 'dist/mcp.js'], stderr: 'pipe',
@@ -47,7 +50,8 @@ async function mcp(env, history, responseLength, failure, permissions, timeout) 
             assert(!tools.find(tool => tool.name === 'notebook_check').inputSchema.properties[key]);
         }
         const result = await client.callTool({
-            name: 'notebook_query', arguments: { notebookId, question, history, responseLength, ...permissions },
+            name: 'notebook_' + command,
+            arguments: { notebookId, ...(command === 'query' ? { question, responseLength } : {}), history, ...permissions },
         }, undefined, { timeout });
         assert.equal(result.isError, failure, JSON.stringify(result.structuredContent));
         assert.deepEqual(result.structuredContent, JSON.parse(result.content[0].text));
@@ -57,7 +61,9 @@ async function mcp(env, history, responseLength, failure, permissions, timeout) 
     }
 }
 
-export async function exercise(t, { port, history, initial, requested, fault, apps, permissions = {} }) {
+export async function exercise(t, {
+    port, history, initial, requested, fault, apps, permissions = {}, command = 'query', sources, failure = false,
+}) {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'h16-'));
     t.after(() => {
         assert.equal(path.dirname(home), os.tmpdir());
@@ -68,9 +74,10 @@ export async function exercise(t, { port, history, initial, requested, fault, ap
         ...browserEnvironment(), NOTEBOOKLM_BROWSER_HOME: home, NOTEBOOKLM_BROWSER_IDS: notebookId,
         ...(process.env.SMOKE_CHROMIUM ? { SMOKE_CHROMIUM: process.env.SMOKE_CHROMIUM } : {}),
     };
-    fs.writeFileSync(path.join(home, 'scenario.json'), JSON.stringify({ initial, fault, apps }));
+    fs.writeFileSync(path.join(home, 'scenario.json'), JSON.stringify({ initial, fault, apps, sources }));
     const run = port === 'cli' ? cli : mcp;
-    const result = await run(env, history, requested, Boolean(fault || apps?.fault), permissions, apps?.modelMs ? 110000 : 60000);
+    const result = await run(env, history, requested, Boolean(failure || fault || apps?.fault),
+        permissions, apps?.modelMs ? 110000 : 60000, command);
     const observed = JSON.parse(fs.readFileSync(path.join(home, 'observed.json'), 'utf8'));
     const { events, requests, launches, errors, url } = observed;
     t.diagnostic(JSON.stringify({ port, history, initial, requested, fault, permissions, appFault: apps?.fault, ...observed, status: result.status,

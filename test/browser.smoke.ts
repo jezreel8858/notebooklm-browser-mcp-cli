@@ -13,8 +13,8 @@ export function literal(text: string) {
     return fence + '\n' + text + '\n' + fence;
 }
 
-import { sourceControls, sourceIdentityCheck } from '../src/sources.ts';
-import { browserChat, checkBrowserNotebook, recoverBrowserTurn } from '../src/ui.ts';
+import { sourceControls, sourceIdentityCheck, sourceInventory } from '../src/sources.ts';
+import { browserChat, checkBrowserNotebook, listBrowserSources, recoverBrowserTurn } from '../src/ui.ts';
 import { inspectCitations } from '../src/citations.ts';
 import { disabledApps } from './fixtures/apps.ts';
 import { browserReadiness } from '../src/readiness.ts';
@@ -587,6 +587,10 @@ async function verifyGroupedSources(page: SmokePage) {
     };
     const open = () =>
         page.locator('aside section button[aria-expanded=true], mat-icon:text-is("expand_more")').count();
+    const inventory = await listBrowserSources(local, notebookId);
+    assert.deepEqual(inventory, available.map(id => ({ id, name: null, selected: true })));
+    assert.equal(await open(), 0);
+    assert.equal(await page.locator('[data-unexpected],[data-submitted]').count(), 0);
     const check = await checkBrowserNotebook(local, notebookId, 'fresh', undefined, available);
     assert.deepEqual(check.source_identity, {
         inventory_count: 43,
@@ -613,6 +617,7 @@ async function verifyGroupedSources(page: SmokePage) {
     assert.equal(browserReadiness(failed, 'fresh', true).failure, 'browser_sources');
     assert.equal(await open(), 1);
     assert.equal(await page.locator('[data-unexpected],[data-submitted]').count(), 0);
+    await assert.rejects(listBrowserSources(interrupted, notebookId), /browser_sources_restore/);
 
     const partial = {
         ...local,
@@ -692,6 +697,13 @@ async function verifySelection(page: SmokePage) {
         .join('');
     await page.setContent(partial);
     assert.equal((await sourceIdentityCheck(rows, ids)).reason, 'count_mismatch');
+    const inventory = (total: number) => sourceInventory(rows, async () => ({
+        ...settings, master_state: 'checked', composer_count: 12, notebook_count: total,
+    }), { expand: async () => {}, restore: async () => ({ ok: true, opened: 0 }) }, () => {}, 550);
+    await assert.rejects(inventory(43), /browser_sources/);
+    await page.setContent('<div class="to-user-container">' + partial + '</div>');
+    await assert.rejects(inventory(12), /browser_sources/);
+    await page.setContent(partial);
     let scans = 0;
     const loading: SmokeLocator['evaluateAll'] = async (fn, arg) => {
         if (++scans === 2) await page.setContent(ids.map((id) => row(id, false)).join(''));

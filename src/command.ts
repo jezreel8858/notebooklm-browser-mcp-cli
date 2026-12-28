@@ -1,5 +1,5 @@
-import { BrowserFailure, check, query, type Session } from './index.ts';
-import { isConsultationNotebookId, parseRequest } from './contracts.ts';
+import { BrowserFailure, check, listSources, query, type Session } from './index.ts';
+import { isConsultationNotebookId, parseRequest, parseSourceOptions } from './contracts.ts';
 import { parseBrowserHistory } from './core.ts';
 
 export const uuid = '^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$';
@@ -22,24 +22,39 @@ export function record(input: unknown): input is Record<string, unknown> {
     return typeof input === 'object' && input !== null && !Array.isArray(input);
 }
 
+export type Command = 'check' | 'query' | 'sources';
 export async function run(
-    command: 'check' | 'query',
+    command: Command,
     args: unknown,
     allowed?: ReadonlySet<string>,
     signal?: AbortSignal,
 ) {
-    const fields =
-        command === 'check'
-            ? ['notebookId', 'history']
-            : ['notebookId', 'history', 'question', 'timeoutSeconds', 'responseLength', 'webSearch', 'googleDrive'];
+    const fields = ['notebookId'];
+    if (command !== 'sources') fields.push('history', 'sourceMode', 'sourceIds', 'sourceNames');
+    if (command === 'query') fields.push('question', 'timeoutSeconds', 'responseLength', 'webSearch', 'googleDrive');
     if (!record(args) || Object.keys(args).some((k) => !fields.includes(k))) throw new InvalidInput();
     const id = targetId(args.notebookId);
     if (allowed && !allowed.has(id)) return { status: 'error', category: 'notebook_not_allowed', before_submit: true };
     if (args.history !== undefined && args.history !== 'fresh' && args.history !== 'continue') throw new InvalidInput();
     const history = parseBrowserHistory(args.history);
-    const session: Session = { history, clearHistoryOnFresh: history === 'fresh', ...(signal ? { signal } : {}) };
-    if (command === 'check') {
+    let session: Session;
+    try {
+        session = {
+            history, clearHistoryOnFresh: command !== 'sources' && history === 'fresh',
+            ...parseSourceOptions(args), ...(signal ? { signal } : {}),
+        };
+    } catch {
+        throw new InvalidInput();
+    }
+    if (command !== 'query') {
         try {
+            if (command === 'sources') {
+                const sources = await listSources(id, session);
+                return {
+                    status: 'success', notebookId: id, sources, total: sources.length,
+                    selected_count: sources.filter(source => source.selected).length, query_submitted: false,
+                };
+            }
             const { observation, failure, fresh, isolation } = await check(id, session);
             return {
                 status: failure ? 'error' : 'ready',

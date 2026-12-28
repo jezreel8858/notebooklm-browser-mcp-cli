@@ -12,6 +12,7 @@ type Observation = Pick<
     | 'fresh_chat_control'
     | 'selected_sources'
     | 'source_identity'
+    | 'source_request'
     | 'previous_answer'
 > & { clear_history_control?: boolean };
 
@@ -47,7 +48,8 @@ export function browserReadiness(
     else if (history === 'fresh' && result.prior_user_turns !== result.prior_answers) failure = 'browser_history_unstable';
     else if (result.draft_present) failure = 'browser_draft_present';
     else if ((linked && history !== 'fresh') || (history === 'fresh' && !fresh)) failure = 'browser_fresh_chat';
-    else if (linked ? !result.source_identity?.matched : !result.selected_sources) failure = 'browser_sources';
+    else if (linked ? !result.source_identity?.matched : !(result.source_request?.requested_count ?? result.selected_sources))
+        failure = 'browser_sources';
     else if (!result.composer_idle || result.previous_answer?.complete === false) failure = 'browser_ui';
     else if (linked && fresh === 'clear_history' && !clear?.()) failure = 'browser_history_protected';
     const isolation = {
