@@ -1,110 +1,56 @@
 # NotebookLM Browser MCP CLI
 
-Consulte um notebook existente no Google Chrome e receba a resposta em Markdown, com referências e diagnósticos em JSON. A CLI, o servidor MCP local e a biblioteca Node.js usam o mesmo adaptador Playwright. Esta integração independente e não oficial não tem vínculo com o Google.
+[![npm](https://img.shields.io/npm/v/notebooklm-browser-mcp-cli)](https://www.npmjs.com/package/notebooklm-browser-mcp-cli)
+[![Node.js ≥ 22.18.0](https://img.shields.io/badge/Node.js-%3E%3D22.18.0-417E38)](https://nodejs.org/)
+[![CI da main](https://github.com/jezreel8858/notebooklm-browser-mcp-cli/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/jezreel8858/notebooklm-browser-mcp-cli/actions/workflows/test.yml)
+[![Licença MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/jezreel8858/notebooklm-browser-mcp-cli/blob/main/LICENSE)
 
-> **Risco de perda de dados. Por padrão, a CLI e o MCP excluem o histórico de conversa do notebook antes de enviar uma pergunta.** Para preservar as mensagens e usá-las como contexto, passe `--continue` na CLI ou `"history": "continue"` no MCP. O login e os diagnósticos não enviam perguntas.
+**Consulte seus notebooks pelo terminal, por um assistente de IA ou pelo seu aplicativo Node.js.** O pacote usa o Playwright para abrir o Google Chrome com um perfil dedicado e devolve a resposta em Markdown, referências e diagnósticos em JSON.
 
-O pacote não cria notebooks, publica fontes ou escolhe o modelo. Mudanças na interface do Google podem interromper a automação ou limitar a captura. Confira as fontes antes de usar uma resposta.
+[Início rápido](#início-rápido) · [CLI](#cli) · [Servidor MCP](#servidor-mcp-por-stdio) · [Node.js](#biblioteca-nodejs) · [Instalação](#instalação) · [Solução de problemas](#solução-de-problemas)
 
-## Pré-requisitos
+> [!WARNING]
+> **Por padrão, uma consulta pela CLI ou pelo MCP exclui o histórico de conversa do notebook antes do envio.**
+> Para manter as mensagens e usá-las como contexto, passe `--continue` na CLI ou `"history": "continue"` no MCP. Todos os exemplos de consulta abaixo preservam a conversa.
 
-- Node.js **22.18.0 ou superior** e npm.
-- Google Chrome instalado separadamente para autenticar e consultar. A instalação do pacote não baixa o navegador.
-- Conta autorizada, notebook existente com fontes e permissão para usar automação. Use um perfil de navegador dedicado.
-- Para o MCP, mantenha as dependências opcionais `@modelcontextprotocol/sdk` e `zod`. A CLI e a biblioteca funcionam sem elas.
+Esta integração é independente e não oficial, sem vínculo com o Google. O pacote consulta notebooks existentes. A criação de notebooks, a publicação de fontes e a seleção de modelo ficam fora do escopo. Mudanças na interface podem afetar a captura. Confira as referências nas fontes originais.
 
-## Instalação
+## Início rápido
 
-Os comandos do registro se aplicam após a publicação de **0.1.1** no npm. Até lá, use o [pacote da GitHub Release](#instalação-pela-github-release). Antes de executar um pacote baixado, confira o nome, a versão e a origem.
+Você precisa de **Node.js 22.18.0 ou superior**, npm, **Google Chrome** instalado separadamente e uma conta autorizada a usar automação. Tenha um notebook com fontes que você possa consultar.
 
-### CLI global
+### 1. Instale e entre na conta
+
+Se quiser mudar a pasta padrão, [configure o perfil do Chrome](#perfil-do-chrome) antes do login. Em um terminal interativo, instale o [pacote do npm](https://www.npmjs.com/package/notebooklm-browser-mcp-cli) e abra o Chrome.
 
 ```sh
-npm install -g notebooklm-browser-mcp-cli
+npm install -g --include=optional notebooklm-browser-mcp-cli@0.1.1
 nlm-browser --version
-nlm-browser --help
-```
-
-### Instalação local
-
-Para usar a biblioteca e os executáveis em um projeto Node.js, rode na raiz do projeto consumidor.
-
-```sh
-npm install notebooklm-browser-mcp-cli
-npm exec --offline -- nlm-browser -v
-```
-
-Em ambiente corporativo, fixe a versão aprovada com `npm install --save-exact --include=optional --ignore-scripts notebooklm-browser-mcp-cli@0.1.1`. Guarde o lockfile no projeto e use `npm ci --include=optional --ignore-scripts` para reproduzir a instalação. Nos exemplos abaixo, substitua `nlm-browser` por `npm exec --offline -- nlm-browser` para chamar a instalação local.
-
-### Execução sob demanda
-
-O pacote oferece dois executáveis. O `npx` precisa do nome do pacote **e** do comando desejado. O primeiro exemplo exibe a ajuda. O segundo inicia um servidor que aguarda um cliente por stdio.
-
-```sh
-npx --yes --package=notebooklm-browser-mcp-cli@0.1.1 nlm-browser --help
-npx --yes --package=notebooklm-browser-mcp-cli@0.1.1 nlm-browser-mcp
-```
-
-## Início rápido e autenticação
-
-Execute o login em um terminal interativo. Entre manualmente na conta autorizada e pressione Enter no terminal para fechar o Chrome.
-
-```sh
 nlm-browser login
 ```
 
-A saída `authentication: "not_verified"` indica que o login precisa ser confirmado com `check`. Substitua o UUID fictício pelo identificador de um notebook autorizado. A CLI também aceita o URL completo `https://notebook.google.com/notebook/<uuid>`.
+Faça login manualmente no Chrome, abra o notebook e confira se todas as fontes estão selecionadas. Volte ao terminal e pressione **Enter** para fechar o navegador. É normal receber `not_verified` no campo `authentication`. O próximo passo confirma o acesso.
+
+### 2. Verifique o notebook
+
+Substitua o UUID fictício pelo identificador de `https://notebook.google.com/notebook/<uuid>`. A CLI também aceita a URL completa. O diagnóstico é somente leitura e não envia perguntas.
+
+```sh
+nlm-browser check 11111111-2222-3333-4444-555555555555 --continue
+```
+
+Confirme que `status` é `ready` e `query_submitted` é `false` no JSON. Em caso de erro, consulte [Solução de problemas](#solução-de-problemas). Para usar um assistente de IA, você já pode [configurar o servidor MCP](#servidor-mcp-por-stdio).
+
+### 3. Faça a primeira pergunta
+
+Escolha o exemplo do seu terminal e substitua o UUID pelo mesmo identificador usado no diagnóstico. Os exemplos preservam a conversa e a preferência de tamanho da resposta. A consulta desliga a Web e o Google Drive no menu de apps conectados. [Veja como ajustar essas opções](#opções-de-consulta).
 
 **PowerShell 7**
 
 ```powershell
 $id = '11111111-2222-3333-4444-555555555555'
-nlm-browser check $id --continue
-if ($LASTEXITCODE -ne 0) { throw 'Confira o diagnóstico antes de consultar.' }
-```
-
-**Bash**
-
-```bash
-id='11111111-2222-3333-4444-555555555555'
-nlm-browser check "$id" --continue
-```
-
-O perfil padrão fica em `~/.notebooklm-browser-mcp-cli/profile`. Para mudar a pasta base, defina `NOTEBOOKLM_BROWSER_HOME` com um caminho absoluto privado **antes** do login. Use o mesmo valor na CLI, no processo MCP e na biblioteca. Um bloqueio impede operações simultâneas no mesmo perfil.
-
-Se a conta exigir entrada direta pelo operador, pare o adaptador e abra manualmente o Chrome com o perfil dedicado. Exemplo para uma instalação padrão no Windows.
-
-```powershell
-$homeBrowser = Join-Path $HOME '.notebooklm-browser-mcp-cli'
-if ($env:NOTEBOOKLM_BROWSER_HOME) { $homeBrowser = $env:NOTEBOOKLM_BROWSER_HOME }
-if (Test-Path (Join-Path $homeBrowser 'profile.lock')) { throw 'Perfil ocupado' }
-$perfil = Join-Path $homeBrowser 'profile'
-$chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
-& $chrome "--user-data-dir=$perfil" --new-window 'https://notebook.google.com/'
-```
-
-Saia do Chrome pelo menu antes de continuar. Respeite recusas de acesso, desafios e limites da conta. Nunca automatize a senha ou o segundo fator.
-
-## CLI
-
-`nlm-browser --version` e `nlm-browser -v` exibem a versão instalada sem abrir o navegador. Use `nlm-browser --help` para consultar a sintaxe.
-
-### Histórico e envio
-
-| Modo | CLI | MCP | Efeito ao consultar |
-| --- | --- | --- | --- |
-| `continue` | `--continue` | `"history": "continue"` | Preserva as mensagens e usa a conversa como contexto. |
-| `fresh` | Omitir `--continue` | Omitir `history` ou usar `"fresh"` | Exige uma conversa vazia. **Exclui o histórico existente** pela interface, recarrega e confirma a limpeza antes do envio. |
-
-Use o mesmo modo no diagnóstico e na consulta. `check` e `notebook_check` são somente leitura. Confira `isolation` para distinguir conversa vazia, continuidade explícita, limpeza ainda por verificar e bloqueio. A CLI e o MCP exigem todas as fontes selecionadas. Em `fresh`, só prossiga se tiver autorização para apagar as mensagens.
-
-Envie a pergunta por stdin em UTF-8, com 1 a 3500 caracteres e até 16 KiB de entrada. O tempo limite de consulta aceita de 30 a 600 segundos e o padrão é 300. Reserve tempo extra para iniciar e fechar o Chrome. Escolha **um** dos exemplos a seguir após o diagnóstico, na mesma sessão de terminal.
-
-**PowerShell 7**
-
-```powershell
-$resposta = 'Quais regras as fontes descrevem? Cite as evidências.' |
-    nlm-browser query $id --continue --timeout 300 |
+$resposta = 'Quais são os três principais riscos do projeto? Cite as fontes.' |
+    nlm-browser query $id --continue |
     ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) {
     $resposta | Format-List category, before_submit, history_clear, response_length
@@ -116,11 +62,61 @@ $resposta | Format-List status, partial, answer, references
 **Bash**
 
 ```bash
-printf '%s\n' 'Quais regras as fontes descrevem? Cite as evidências.' |
-  nlm-browser query "$id" --continue --timeout 300
+id='11111111-2222-3333-4444-555555555555'
+printf '%s\n' 'Quais são os três principais riscos do projeto? Cite as fontes.' |
+  nlm-browser query "$id" --continue
 ```
 
-Para perguntas privadas, evite literais no histórico do terminal. Leia um arquivo UTF-8 protegido com `Get-Content -Raw -Encoding utf8 -LiteralPath ./pergunta.txt | nlm-browser query $id --continue` no PowerShell ou `nlm-browser query "$id" --continue < pergunta.txt` no Bash.
+Leia a resposta em `answer` e confira as citações em `references`. Se `partial` for `true`, abra a conversa no Chrome para revisar o que foi capturado.
+
+## CLI
+
+| Tarefa | CLI | Ferramenta MCP |
+| --- | --- | --- |
+| Entrar na conta | `nlm-browser login` | Login manual pela CLI |
+| Verificar o acesso | `nlm-browser check <uuid> --continue` | `notebook_check` com `history: "continue"` |
+| Perguntar sem apagar a conversa | `nlm-browser query <uuid> --continue` com a pergunta na entrada padrão | `notebook_query` com `question` e `history: "continue"` |
+| Ver a ajuda ou a versão | `nlm-browser --help` ou `nlm-browser -v` | Versão em `serverInfo` na inicialização |
+
+Envie a pergunta em UTF-8 pela entrada padrão (stdin), com 1 a 3500 caracteres e até 16 KiB. Para evitar perguntas privadas no histórico do terminal, leia um arquivo protegido com `Get-Content -Raw -Encoding utf8 -LiteralPath ./pergunta.txt | nlm-browser query $id --continue` no PowerShell ou `nlm-browser query "$id" --continue < pergunta.txt` no Bash.
+
+### Histórico e envio
+
+| Modo | CLI | MCP | Efeito ao consultar |
+| --- | --- | --- | --- |
+| `continue` | `--continue` | `"history": "continue"` | Preserva as mensagens e usa a conversa como contexto. |
+| `fresh` (padrão) | Omitir `--continue` | Omitir `history` ou usar `"fresh"` | **Exclui o histórico existente**, recarrega o notebook e confirma que a conversa está vazia antes de enviar. |
+
+Use o mesmo modo no diagnóstico e na consulta. `check` e `notebook_check` apenas verificam o estado. O campo `isolation` distingue conversa vazia, continuidade explícita, limpeza pendente de verificação e bloqueio. Use `fresh` somente com autorização para apagar as mensagens.
+
+### Opções de consulta
+
+| CLI | MCP e biblioteca Node.js | Se você omitir a opção |
+| --- | --- | --- |
+| `--timeout 300` | `timeoutSeconds`, inteiro de 30 a 600 | A CLI e o MCP usam 300 segundos. Informe o valor na biblioteca. |
+| `--web-search` | `webSearch: true` | Desliga a pesquisa na Web. |
+| `--google-drive` | `googleDrive: true` | Desliga o acesso ao Drive nos apps conectados. |
+| `--response-length longer` | `responseLength` aceita `default`, `longer` ou `shorter` | Mantém a preferência salva no notebook. |
+
+Por exemplo, no PowerShell, para permitir pesquisa na Web e salvar a preferência por respostas mais longas, use o `$id` do início rápido.
+
+```powershell
+'Quais prazos as fontes mencionam?' |
+    nlm-browser query $id --continue --web-search --response-length longer
+```
+
+<details>
+<summary>Como funcionam a Web, o Google Drive e o tamanho da resposta</summary>
+
+**Web e Google Drive.** Em cada consulta, o adaptador verifica os dois interruptores no menu de apps conectados. Você pode combinar `--web-search` e `--google-drive`. O adaptador não conecta contas nem altera a lista de fontes. Desligar o Drive mantém os documentos já adicionados ao notebook.
+
+O NotebookLM pode manter os interruptores na posição usada na última consulta. O adaptador reaplica as duas escolhas antes do próximo envio. `browser_capture.external_sources` registra `web_search`, `google_drive` e `state: "verified"`. Esses campos confirmam o estado da interface. O modelo pode responder sem usar os serviços permitidos.
+
+**Tamanho da resposta.** O valor `default` seleciona **Padrão**, `longer` seleciona **Mais longa** e `shorter` seleciona **Mais curta**. Um valor explícito pode alterar a preferência para consultas futuras. Use essa opção somente com autorização. A quantidade de palavras pode variar.
+
+O adaptador salva a preferência quando necessário e reabre a janela para conferir a mudança. Quando você solicita o ajuste, `browser_capture.response_length` registra `previous`, `requested` e `state: "verified"` em caso de sucesso. Em caso de erro, `response_length` na raiz pode indicar `saving` (tentativa de salvar sem confirmação) ou `unverified` (falha na conferência).
+
+</details>
 
 ### Como interpretar o resultado
 
@@ -129,95 +125,85 @@ Para perguntas privadas, evite literais no histórico do terminal. Leia um arqui
 - `before_submit: true` indica falha antes da tentativa de envio. Mesmo assim, o histórico ou as configurações podem ter mudado. Confira `history_clear`, `response_length` e a interface. Em erro ou cancelamento sem essa indicação, verifique se a pergunta já apareceu no notebook.
 - Cada chamada tenta enviar uma vez. A CLI e o MCP não mantêm diário entre chamadas. Repetir um comando pode duplicar a pergunta ou apagar a resposta anterior.
 
-A biblioteca usa o botão **Copiar** da resposta final e entrega o Markdown original em `answer` quando a comparação com a tela passa. Confira `browser_capture.format`, `native_markdown` e `limitations`. As citações continuam em `references` mesmo quando a cópia omite os marcadores. Veja as prévias por número em `browser_capture.citations` e o alcance em `citation_mapping`. Para tabelas com separadores escapados pela biblioteca, `table_repair` conserva o original. Consulte os [critérios de captura](https://github.com/jezreel8858/notebooklm-browser-mcp-cli/blob/main/docs/captura.md).
-
-### Web e Google Drive
-
-**Cada consulta começa com Web e Google Drive desligados por padrão.** A CLI, o MCP e a biblioteca verificam os dois interruptores no menu de apps conectados do campo de pergunta. A omissão de cada opção equivale a `false`, inclusive quando o NotebookLM abre com esse recurso ligado ou a consulta anterior usou o recurso.
-
-| Acesso solicitado | Opções de `query` na CLI | Campos de `notebook_query` ou do primeiro argumento de `query` na biblioteca |
-| --- | --- | --- |
-| Ambos desligados | Omitir as duas opções | `{}` |
-| Somente Web | `--web-search` | `{"webSearch":true}` |
-| Somente Google Drive | `--google-drive` | `{"googleDrive":true}` |
-| Ambos ligados | `--web-search --google-drive` | `{"webSearch":true,"googleDrive":true}` |
-
-As opções da CLI são interruptores sem valor. No MCP e na biblioteca use valores booleanos. Você pode combinar essas escolhas com o tamanho da resposta e com `fresh` ou `continue`. O modo de histórico é independente. A CLI e o MCP continuam usando `fresh` por padrão, com exclusão do histórico anterior.
-
-Este exemplo mantém a conversa, permite somente Web e solicita uma resposta mais longa.
-
-```powershell
-'Explique a sequência de validação do pedido.' | nlm-browser query $id --continue --web-search --response-length longer
-```
-
-Se houver autorização para consultar apenas o Drive entre os apps conectados, use `'Quais prazos estão documentados?' | nlm-browser query $id --continue --google-drive`.
-
-A chamada de `notebook_query` equivalente ao primeiro exemplo, com acesso à Web, recebe os seguintes argumentos.
-
-```json
-{
-  "notebookId": "11111111-2222-3333-4444-555555555555",
-  "history": "continue",
-  "question": "Explique a sequência de validação do pedido.",
-  "webSearch": true,
-  "googleDrive": false,
-  "responseLength": "longer"
-}
-```
-
-A automação usa somente os interruptores existentes. Ela não conecta apps, não concede acesso a contas e não altera a lista de documentos do notebook. Desligar o Drive mantém os documentos já adicionados às fontes. O NotebookLM pode manter os estados após a resposta. A biblioteca reaplica a política a cada nova consulta.
-
-`browser_capture.external_sources` informa `web_search`, `google_drive` e `state: "verified"` para os estados conferidos na interface antes do envio. Esses campos não indicam se o modelo efetivamente consultou um serviço. Se faltar um controle ou houver um estado ambíguo ou divergente, a consulta para com `browser_external_sources` e `before_submit: true`. Confira o histórico e os interruptores antes de uma nova tentativa, pois a preparação pode já ter feito alterações. Os comandos de verificação continuam somente leitura.
-
-### Tamanho da resposta
-
-Use `--response-length` na consulta pela CLI ou `responseLength` no pedido da biblioteca e de `notebook_query`.
-
-| Valor | Opção em Configurar as conversas |
-| --- | --- |
-| `default` | Padrão |
-| `longer` | Mais longa |
-| `shorter` | Mais curta |
-
-**Omitir o parâmetro mantém a preferência atual.** O valor explícito `default` seleciona Padrão, inclusive se o notebook estava em Mais longa ou Mais curta. O NotebookLM salva a preferência para as próximas consultas. Use apenas em notebooks onde você pode alterar essa configuração.
-
-Este exemplo usa a CLI e mantém a conversa atual.
-
-```powershell
-'Explique as regras das fontes.' | nlm-browser query $id --continue --response-length longer
-```
-
-Para fazer o mesmo pedido pelo MCP, passe estes argumentos a `notebook_query`.
-
-```json
-{
-  "notebookId": "11111111-2222-3333-4444-555555555555",
-  "history": "continue",
-  "question": "Explique as regras das fontes.",
-  "responseLength": "longer"
-}
-```
-
-Na biblioteca, defina `responseLength` no primeiro argumento de `query`, junto com `question`. Use `history` na sessão, como no exemplo de integração. A configuração é independente de `fresh` e `continue`. `check` e `notebook_check` continuam somente leitura.
-
-O adaptador confere o grupo de tamanho na interface, salva apenas quando necessário e reabre a janela para conferir a mudança. A pergunta permanece intacta. Em caso de sucesso, `browser_capture.response_length` registra `previous`, `requested` e `state: "verified"` se você solicitou o ajuste. A quantidade de palavras pode variar mesmo com a mesma preferência.
-
-Se a interface estiver ambígua ou a escolha não puder ser confirmada, `browser_response_length` bloqueia o envio. Em um erro, confira `response_length` e `history_clear` na raiz do resultado. O estado `saving` indica uma tentativa de salvar sem confirmação. O estado `unverified` indica que a nova conferência falhou. Mesmo com `before_submit: true`, o tamanho ou o histórico podem ter mudado. Inspecione a interface antes de qualquer nova tentativa.
+O adaptador usa o botão **Copiar** da resposta final e entrega o Markdown original em `answer` quando a comparação com a tela passa. Confira `browser_capture.format`, `native_markdown` e `limitations`. As citações continuam em `references` mesmo quando a cópia omite os marcadores. Veja as prévias por número em `browser_capture.citations` e o alcance em `citation_mapping`. Para tabelas com separadores escapados pela biblioteca, `table_repair` conserva o original. Consulte os [critérios de captura](https://github.com/jezreel8858/notebooklm-browser-mcp-cli/blob/main/docs/captura.md).
 
 ## Servidor MCP por stdio
 
-Faça o login pela CLI antes de iniciar o servidor. O servidor só aceita UUIDs presentes em `NOTEBOOKLM_BROWSER_IDS`, separados por vírgula. Uma lista ausente, vazia ou inválida bloqueia todos os destinos. Restrinja a lista aos notebooks autorizados e reinicie o servidor ao alterá-la. O bloqueio da lista é exclusivo do MCP.
+Faça o [login e o diagnóstico](#início-rápido) no mesmo ambiente do cliente. O executável `nlm-browser-mcp` se comunica pela entrada e saída padrão. O cliente inicia o processo localmente.
 
-| Ferramenta | Entradas e efeitos |
-| --- | --- |
-| `notebook_check` | Recebe `notebookId` e o modo opcional `history`. Diagnóstico somente leitura (`readOnlyHint=true`). |
-| `notebook_query` | Recebe os mesmos campos e `question`. Aceita `timeoutSeconds`, `responseLength`, `webSearch` e `googleDrive`. Declara `destructiveHint=true` e `idempotentHint=false`. **O padrão `fresh` exclui o histórico.** |
+1. Escolha a configuração do seu cliente. Se já houver outros servidores, acrescente apenas a entrada `notebooklm-browser`.
+2. Substitua o UUID em `NOTEBOOKLM_BROWSER_IDS`. Para autorizar vários notebooks, separe os UUIDs por vírgula. **Uma lista ausente, vazia ou inválida bloqueia todos os notebooks.** Essa restrição é exclusiva do MCP.
+3. Se você personalizou `NOTEBOOKLM_BROWSER_HOME`, inclua o mesmo valor em `env`. Reinicie o servidor depois de alterar a configuração. Mantenha identificadores privados fora do Git.
 
-Nenhuma ferramenta aceita credenciais, caminho de perfil ou controles de exclusão avulsos. Faça uma operação por vez. Ajuste o tempo limite da ferramenta no cliente acima da duração da consulta mais o tempo de abertura e fechamento do Chrome. Se houver timeout, inspecione a conversa antes de repetir.
+### Configuração por cliente
 
-### Configuração genérica via npx
+Os exemplos usam `npx` com a versão fixada. São orientações de configuração, sem homologação de cada cliente.
 
-Ajuste o UUID e, se necessário, acrescente `NOTEBOOKLM_BROWSER_HOME` a `env`. O nome da chave raiz depende do cliente. Estes exemplos orientam a configuração e não representam homologação dos clientes.
+<details>
+<summary><strong>GitHub Copilot no IntelliJ IDEA</strong> · mcp.json</summary>
+
+No [GitHub Copilot no IntelliJ IDEA](https://docs.github.com/en/copilot/how-tos/copilot-in-your-ide/customize-copilot/extend-copilot-with-tools-and-context/extend-copilot-chat-with-mcp?tool=jetbrains), abra **Add MCP Tools** em modo agente e edite `mcp.json`. Confira se a política da organização permite MCP.
+
+```json
+{
+  "servers": {
+    "notebooklm-browser": {
+      "command": "npx",
+      "args": ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.1", "nlm-browser-mcp"],
+      "env": {
+        "NOTEBOOKLM_BROWSER_IDS": "11111111-2222-3333-4444-555555555555"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>VS Code</strong> · mcp.json</summary>
+
+Use a [configuração de servidores do VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration) no perfil do usuário ou em `.vscode/mcp.json`.
+
+```json
+{
+  "servers": {
+    "notebooklm-browser": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.1", "nlm-browser-mcp"],
+      "env": {
+        "NOTEBOOKLM_BROWSER_IDS": "11111111-2222-3333-4444-555555555555"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>Codex</strong> · config.toml</summary>
+
+No [Codex](https://developers.openai.com/codex/mcp/), use o arquivo de usuário `~/.codex/config.toml`. O exemplo reserva 60 segundos para iniciar o servidor e 720 para executar cada ferramenta.
+
+```toml
+[mcp_servers.notebooklm-browser]
+command = "npx"
+args = ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.1", "nlm-browser-mcp"]
+startup_timeout_sec = 60
+tool_timeout_sec = 720
+
+[mcp_servers.notebooklm-browser.env]
+NOTEBOOKLM_BROWSER_IDS = "11111111-2222-3333-4444-555555555555"
+```
+
+</details>
+
+<details>
+<summary><strong>Claude Desktop</strong> · claude_desktop_config.json</summary>
+
+No [Claude Desktop](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop), use a [configuração manual de servidores locais](https://modelcontextprotocol.io/docs/develop/connect-local-servers) em `claude_desktop_config.json` quando disponível.
 
 ```json
 {
@@ -233,34 +219,49 @@ Ajuste o UUID e, se necessário, acrescente `NOTEBOOKLM_BROWSER_HOME` a `env`. O
 }
 ```
 
+</details>
+
+<details>
+<summary>Windows, Linux e alternativas ao npx</summary>
+
 - **Linux** — confira se o `PATH` do cliente inclui Node.js e `npx`. É possível informar o caminho absoluto retornado por `command -v npx`.
 - **Windows** — se o cliente exigir um interpretador para `npx.cmd`, use `"command": "cmd.exe"` e `"args": ["/d", "/c", "npx.cmd", "--yes", "--package=notebooklm-browser-mcp-cli@0.1.1", "nlm-browser-mcp"]`. Mantenha os argumentos fixos e sob controle do operador.
 - **Instalação global** — use `"command": "nlm-browser-mcp"` com `"args": []` se o executável estiver no `PATH` do cliente. No Windows, aplique a mesma adaptação para `nlm-browser-mcp.cmd` se necessário.
 - **Instalação local com versão fixada** — use `"command": "node"` e `"args": ["C:/projetos/consulta/node_modules/notebooklm-browser-mcp-cli/dist/mcp.js"]`. No Linux, ajuste o caminho absoluto, por exemplo `/opt/consulta/node_modules/notebooklm-browser-mcp-cli/dist/mcp.js`. Essa opção evita downloads durante a inicialização.
 
-### Configuração por cliente
+</details>
 
-- [GitHub Copilot no IntelliJ IDEA](https://docs.github.com/en/copilot/how-tos/copilot-in-your-ide/customize-copilot/extend-copilot-with-tools-and-context/extend-copilot-chat-with-mcp?tool=jetbrains) — em **Add MCP Tools**, abra `mcp.json` e troque a chave raiz `mcpServers` por `servers` no exemplo. Confira se a política da organização permite MCP.
-- [VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration) — para a configuração gerenciada pelo editor em `.vscode/mcp.json`, use a chave raiz `servers` e acrescente `"type": "stdio"` ao lado de `command`. Evite versionar identificadores privados.
-- [Claude Desktop](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop) — em versões com [configuração manual de servidores locais](https://modelcontextprotocol.io/docs/develop/connect-local-servers), use `mcpServers` em `claude_desktop_config.json`.
-- [Codex](https://developers.openai.com/codex/mcp/) — no arquivo de usuário `~/.codex/config.toml`, use a sintaxe TOML abaixo. O exemplo reserva 60 segundos para iniciar o servidor e 720 para executar cada ferramenta.
+### Primeira chamada MCP
 
-```toml
-[mcp_servers.notebooklm-browser]
-command = "npx"
-args = ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.1", "nlm-browser-mcp"]
-startup_timeout_sec = 60
-tool_timeout_sec = 720
+Confirme que o cliente lista `notebook_check` e `notebook_query`. Use somente o UUID no campo `notebookId`. Comece com `notebook_check`, que é somente leitura (`readOnlyHint=true`).
 
-[mcp_servers.notebooklm-browser.env]
-NOTEBOOKLM_BROWSER_IDS = "11111111-2222-3333-4444-555555555555"
+```json
+{
+  "notebookId": "11111111-2222-3333-4444-555555555555",
+  "history": "continue"
+}
 ```
+
+Quando o resultado indicar `ready`, envie os argumentos abaixo a `notebook_query`. **Omitir `history` permite a exclusão da conversa.** A ferramenta declara `destructiveHint=true` e `idempotentHint=false`.
+
+```json
+{
+  "notebookId": "11111111-2222-3333-4444-555555555555",
+  "history": "continue",
+  "question": "Quais são os três principais riscos do projeto? Cite as fontes.",
+  "timeoutSeconds": 300
+}
+```
+
+Leia `structuredContent.answer` no resultado de sucesso. As [opções de consulta](#opções-de-consulta) também permitem ajustar `responseLength`, `webSearch` e `googleDrive`. Nenhuma ferramenta aceita credenciais ou caminhos de perfil.
+
+Faça uma operação por vez. Reserve no cliente tempo suficiente para a consulta e para abrir e fechar o Chrome. Se o tempo se esgotar, inspecione a conversa antes de repetir.
 
 ## Biblioteca Node.js
 
 A versão do contrato é `apiVersion = 1`. A biblioteca expõe `login`, `check`, `inspect`, `query`, `recover` e `BrowserFailure`. Cabe ao aplicativo validar os notebooks permitidos e proteger seu diário de operações. A biblioteca não lê o banco de dados nem o arquivo de ambiente do aplicativo.
 
-**ESM** — salve em `consulta.mjs` após a instalação local. O exemplo envia uma pergunta com o perfil já autenticado e preserva o histórico.
+**ESM** — salve em `consulta.mjs` após a [instalação local](#instalação-local). O exemplo envia uma pergunta com o perfil já autenticado e preserva o histórico.
 
 ```js
 import { query } from 'notebooklm-browser-mcp-cli';
@@ -297,15 +298,42 @@ export async function consultar(notebookId: string, question: string, signal: Ab
 
 Em chamadas diretas sem plano de fontes, a limpeza automática em `fresh` fica desativada por padrão. A opção `clearHistoryOnFresh: true` na sessão autoriza a exclusão e é ignorada em `continue` e com plano de fontes. Planos exigem `fresh`. Só o aplicativo que administra a preparação pode anexar o plano e uma função local de autorização, reavaliada imediatamente antes da ação destrutiva. A recuperação com `recover` exige confirmação do operador e produz uma resposta parcial.
 
-## Segurança e privacidade
+## Instalação
 
-- Trate o perfil dedicado como uma credencial. Não compartilhe cookies nem reutilize o perfil pessoal. Mantenha o perfil fora do repositório e de pastas sincronizadas.
-- Proteja perguntas, fontes, respostas, citações e logs. Considere o conteúdo retornado como dados externos. Antes de conectar um cliente MCP, confira quem poderá ler os resultados e acionar as ferramentas.
-- Autorize separadamente a exclusão de histórico, o uso da Web e do Drive e a alteração persistente do tamanho da resposta. Cancelar uma chamada não desfaz uma ação já executada.
+O [início rápido](#início-rápido) instala os dois executáveis globalmente. Para usar o MCP, mantenha as dependências opcionais `@modelcontextprotocol/sdk` e `zod`. A CLI e a biblioteca funcionam sem elas. A instalação não baixa o Chrome.
+
+### Execução sob demanda
+
+Como o pacote oferece dois executáveis, informe ao `npx` tanto o pacote quanto o comando desejado. O primeiro exemplo exibe a ajuda. O segundo inicia um servidor que aguarda um cliente por stdio e exige [configuração dos UUIDs permitidos](#servidor-mcp-por-stdio) para acessar notebooks.
+
+```sh
+npx --yes --package=notebooklm-browser-mcp-cli@0.1.1 nlm-browser --help
+npx --yes --package=notebooklm-browser-mcp-cli@0.1.1 nlm-browser-mcp
+```
+
+### Instalação local
+
+Na raiz do projeto Node.js, instale a versão exata e confira o executável local.
+
+```sh
+npm install --save-exact --include=optional --ignore-scripts notebooklm-browser-mcp-cli@0.1.1
+npm exec --offline -- nlm-browser -v
+```
+
+Guarde o lockfile e use `npm ci --include=optional --ignore-scripts` para reproduzir a instalação. Nos exemplos, substitua `nlm-browser` por `npm exec --offline -- nlm-browser`.
+
+### Atualização e remoção
+
+Confira a versão disponível com `npm view notebooklm-browser-mcp-cli version`. Para atualizar, repita o comando de instalação com a versão aprovada e atualize também os argumentos do `npx` no cliente MCP.
+
+Para remover a instalação global, use `npm uninstall -g notebooklm-browser-mcp-cli`. Para remover a dependência local, execute `npm uninstall notebooklm-browser-mcp-cli` na raiz do projeto. Remova também a configuração do servidor no cliente. O perfil do Chrome é mantido separadamente e pode conter uma sessão ativa.
 
 ## Instalação pela GitHub Release
 
-Prefira o npm quando a versão aprovada estiver no registro. Para auditar o arquivo distribuído ou instalar a partir de uma versão arquivada, baixe o `.tgz`, `SHA256SUMS` e `manifest.json` da mesma [GitHub Release](https://github.com/jezreel8858/notebooklm-browser-mcp-cli/releases). A versão **0.1.0** já tem [release no GitHub](https://github.com/jezreel8858/notebooklm-browser-mcp-cli/releases/tag/v0.1.0) e não oferece `--version`. Ajuste a versão abaixo quando a **0.1.1** estiver disponível.
+<details>
+<summary>Verificar o SHA-256 e instalar um pacote arquivado</summary>
+
+Baixe o `.tgz`, `SHA256SUMS` e `manifest.json` da mesma [GitHub Release](https://github.com/jezreel8858/notebooklm-browser-mcp-cli/releases). O exemplo usa a [v0.1.0](https://github.com/jezreel8858/notebooklm-browser-mcp-cli/releases/tag/v0.1.0), que oferece `--help` e ainda não inclui `--version`. Ajuste `$pacote` ao nome do arquivo baixado.
 
 Abra o PowerShell 7 na pasta nova contendo os três arquivos. Verifique o hash antes da instalação. O npm ainda precisa resolver as dependências.
 
@@ -325,17 +353,49 @@ npm exec --offline -- nlm-browser --help
 
 No Linux, confira os arquivos com `sha256sum -c SHA256SUMS` antes de instalar. O manifesto identifica a versão da API, a versão do Playwright e os hashes SHA-256 dos arquivos JavaScript. Guarde o pacote para futuras instalações pelo lockfile.
 
+</details>
+
+## Perfil do Chrome
+
+O perfil padrão fica em `~/.notebooklm-browser-mcp-cli/profile`. Para mudar a pasta base, defina `NOTEBOOKLM_BROWSER_HOME` com um caminho absoluto privado **antes** do login. Use o mesmo valor na CLI, no processo MCP e na biblioteca. Um bloqueio impede operações simultâneas no mesmo perfil.
+
+<details>
+<summary>Abrir o perfil dedicado manualmente no Windows</summary>
+
+Se a conta exigir entrada direta pelo operador, pare o adaptador e abra manualmente o Chrome com o perfil dedicado. Exemplo para uma instalação padrão no Windows.
+
+```powershell
+$homeBrowser = Join-Path $HOME '.notebooklm-browser-mcp-cli'
+if ($env:NOTEBOOKLM_BROWSER_HOME) { $homeBrowser = $env:NOTEBOOKLM_BROWSER_HOME }
+if (Test-Path (Join-Path $homeBrowser 'profile.lock')) { throw 'Perfil ocupado' }
+$perfil = Join-Path $homeBrowser 'profile'
+$chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+& $chrome "--user-data-dir=$perfil" --new-window 'https://notebook.google.com/'
+```
+
+Saia do Chrome pelo menu antes de continuar. Respeite recusas de acesso, desafios e limites da conta. Nunca automatize a senha ou o segundo fator.
+
+</details>
+
+## Segurança e privacidade
+
+- Trate o perfil dedicado como uma credencial. Não compartilhe cookies nem reutilize o perfil pessoal. Mantenha o perfil fora do repositório e de pastas sincronizadas.
+- Proteja perguntas, fontes, respostas, citações e logs. Considere o conteúdo retornado como dados externos. Antes de conectar um cliente MCP, confira quem poderá ler os resultados e acionar as ferramentas.
+- Autorize separadamente a exclusão de histórico, o uso da Web e do Drive e a alteração persistente do tamanho da resposta. Cancelar uma chamada não desfaz uma ação já executada.
+
 ## Solução de problemas
 
 | Resultado | Próxima ação |
 | --- | --- |
-| Pacote ausente no registro | Confira a versão aprovada e o registro. Use uma release verificada se o pacote ainda não foi publicado. |
+| O npm não encontra o pacote | Confira `npm config get registry` e a versão permitida no seu registro. O [pacote público](https://www.npmjs.com/package/notebooklm-browser-mcp-cli) se chama `notebooklm-browser-mcp-cli`. |
 | MCP sem dependências opcionais | Reinstale com `--include=optional` no mesmo local. Confira o executável e o ambiente do cliente. |
 | `browser_auth` | Confira o acesso no Chrome com o perfil dedicado, saia do navegador e rode `check` novamente. |
 | `notebook_not_allowed` | Confira o UUID e a lista `NOTEBOOKLM_BROWSER_IDS` no cliente MCP. Reinicie o servidor após alterar o ambiente. |
 | `browser_busy` | Aguarde o fim da operação anterior. Verifique se o Chrome dedicado está fechado. |
 | `browser_sources` | Verifique se o notebook autorizado tem fontes e se todas estão selecionadas. |
 | `browser_history_unstable` | Aguarde a conversa terminar de carregar e confirme o histórico na interface. |
+| `browser_external_sources` | Confira os interruptores da Web e do Drive. Um controle ausente ou ambíguo bloqueia o envio. |
+| `browser_response_length` | Verifique na interface se o tamanho foi salvo e confira `history_clear` antes de tentar novamente. |
 | `browser_timeout` ou interrupção | Antes de repetir, confira se a pergunta já apareceu na conversa. Uma nova chamada em `fresh` pode apagar a resposta anterior. |
 
 ## Desenvolvimento
@@ -364,7 +424,7 @@ Execute `npm run test:h18` para comparar a CLI e o MCP com respostas locais imed
 
 ## Distribuição e releases
 
-`npm pack` compila o projeto e gera um pacote local. Para preparar uma release, siga o [guia operacional de publicação npm](https://github.com/jezreel8858/notebooklm-browser-mcp-cli/blob/main/docs/publicacao-npm.md). Use `npm run release:prepare` para gerar os artefatos em `release/` e `npm run release:verify` para verificá-los. Preserve o mesmo arquivo para teste, publicação e distribuição no GitHub. A primeira publicação npm da versão 0.1.1 cabe ao mantenedor.
+`npm pack` compila o projeto e gera um pacote local. Para preparar uma release, siga o [guia operacional de publicação npm](https://github.com/jezreel8858/notebooklm-browser-mcp-cli/blob/main/docs/publicacao-npm.md). Use `npm run release:prepare` para gerar os artefatos em `release/` e `npm run release:verify` para verificá-los. Preserve o mesmo arquivo para teste, publicação e distribuição no GitHub.
 
 ## Licença
 
