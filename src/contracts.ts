@@ -14,6 +14,38 @@ export interface BrowserSourcePlan {
     temporary: string[];
 }
 
+export const sourceModes = ['all', 'selected', 'current'] as const;
+export interface SourceOptions {
+    sourceMode?: (typeof sourceModes)[number];
+    sourceIds?: string[];
+    sourceNames?: string[];
+}
+
+export type SourceChoice = SourceOptions & Required<Pick<SourceOptions, 'sourceMode'>>;
+
+/** The browser resolves these selectors against its own inventory. Never accept a caller's inventory here. */
+export function parseSourceOptions(input: { [K in keyof SourceOptions]?: unknown }): SourceChoice | undefined {
+    const { sourceMode, sourceIds, sourceNames } = input;
+    if (sourceMode !== 'selected') {
+        if (sourceIds !== undefined || sourceNames !== undefined ||
+            (sourceMode !== undefined && sourceMode !== 'all' && sourceMode !== 'current'))
+            throw new Error('Modo de fontes inválido.');
+        return sourceMode === undefined ? undefined : { sourceMode };
+    }
+    const selectors = (items: unknown, validate: (s: string) => boolean): string[] => {
+        if (items === undefined) return [];
+        if (!Array.isArray(items) || !items.length || items.length > 1200 ||
+            !Array.from(items).every(s => typeof s === 'string' && validate(s)) ||
+            new Set(items).size !== items.length) throw new Error('Lista de fontes inválida.');
+        return [...items];
+    };
+    const ids = selectors(sourceIds, validId);
+    const names = selectors(sourceNames, s => s.length <= 512 && !!s.trim() && s === s.trim());
+    if ((!ids.length && !names.length) || ids.length + names.length > 1200)
+        throw new Error('Informe as fontes desejadas.');
+    return { sourceMode, ...(ids.length ? { sourceIds: ids } : {}), ...(names.length ? { sourceNames: names } : {}) };
+}
+
 function parseSourcePlan(value: unknown): BrowserSourcePlan {
     const plan = record(value);
     const valid = (ids: unknown): ids is string[] =>

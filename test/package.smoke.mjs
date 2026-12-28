@@ -59,7 +59,7 @@ function consumer(directory, optional) {
         import assert from 'node:assert/strict';
         import * as library from '${name}';
         assert.equal(library.apiVersion, 1);
-        for (const key of ['login', 'check', 'inspect', 'query', 'recover', 'BrowserFailure'])
+        for (const key of ['login', 'check', 'inspect', 'listSources', 'query', 'recover', 'BrowserFailure'])
             assert.equal(typeof library[key], 'function', key);
     `;
     execFileSync(process.execPath, ['--input-type=module', '-e', source], { cwd, env });
@@ -68,9 +68,13 @@ function consumer(directory, optional) {
 
 function typecheck({ cwd, modules }) {
     writeFileSync(join(cwd, 'consumer.mts'), `
-        import { apiVersion, query, type ConsultationRequest } from '${name}';
+        import { apiVersion, listSources, query, type ConsultationRequest, type SourceEntry } from '${name}';
         const api: 1 = apiVersion;
-        export const ask = (request: ConsultationRequest) => query(request, { history: 'continue' });
+        export const list = (id: string): Promise<SourceEntry[]> => listSources(id);
+        export async function ask(request: ConsultationRequest) {
+            const result = await query(request, { history: 'continue', sourceMode: 'current' });
+            if (result.status === 'success') return result.browser_capture.source_selection?.selected_ids;
+        }
     `);
     const dist = join(modules, name, 'dist');
     const declarations = readdirSync(dist, { recursive: true })
@@ -99,7 +103,9 @@ function run(bin, executable, args, status = 0) {
 }
 
 function cli(bin) {
-    assert.match(run(bin, 'nlm-browser', ['--help']).stdout, /--version/);
+    const help = run(bin, 'nlm-browser', ['--help']).stdout;
+    assert.match(help, /--version/);
+    assert.match(help, /--source-mode/);
     for (const flag of ['--version', '-v']) assert.equal(run(bin, 'nlm-browser', [flag]).stdout.trim(), version);
     const invalid = run(bin, 'nlm-browser', ['--unknown'], 2);
     assert.deepEqual(JSON.parse(invalid.stdout), { status: 'error', category: 'invalid_arguments' });
@@ -130,6 +136,9 @@ async function handshake(command, argv, options) {
         assert.equal(serverInfo.version, version);
         send({ method: 'notifications/initialized' });
         const { tools } = await rpc(2, 'tools/list', {});
+        assert.equal(tools.find(t => t.name === 'notebook_sources')?.annotations?.readOnlyHint, true);
+        assert.deepEqual(tools.find(t => t.name === 'notebook_query').inputSchema.properties.sourceMode.enum,
+            ['all', 'selected', 'current']);
         assert.equal(tools.find(t => t.name === 'notebook_check')?.annotations?.readOnlyHint, true);
         assert.equal(tools.find(t => t.name === 'notebook_query')?.annotations?.destructiveHint, true);
         const denied = await rpc(3, 'tools/call', {

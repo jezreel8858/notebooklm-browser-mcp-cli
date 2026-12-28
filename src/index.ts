@@ -2,22 +2,25 @@ import type { LengthChange } from './settings.ts';
 import { browserReadiness } from './readiness.ts';
 import os from 'node:os';
 import path from 'node:path';
-import { browserChat, browserPage, checkBrowserNotebook, openBrowser, recoverBrowserTurn, type HistoryClearState, type Page } from './ui.ts';
+import { browserChat, browserPage, checkBrowserNotebook, listBrowserSources, openBrowser, recoverBrowserTurn, type HistoryClearState, type Page } from './ui.ts';
 import { BrowserFailure, parseBrowserHistory, queryBrowserChat, type BrowserHistoryPolicy } from './core.ts';
 import {
     CONSULTATION_MAX_TRANSPORT_BYTES,
     fingerprint,
     isConsultationNotebookId,
     parseRequest,
+    parseSourceOptions,
     validId,
     type ConsultationRequest,
+    type SourceOptions,
 } from './contracts.ts';
 export { BrowserFailure } from './core.ts';
 export type { ConsultationRequest, BrowserSourcePlan, ResponseLength } from './contracts.ts';
+export type { SourceEntry } from './sources.ts';
 
 export const apiVersion = 1;
 
-export interface Session {
+export interface Session extends SourceOptions {
     /** Operator-owned directory, separate from the default Chrome profile. */
     home?: string;
     signal?: AbortSignal;
@@ -25,6 +28,16 @@ export interface Session {
     history?: BrowserHistoryPolicy;
     /** Destructive. CLI and MCP opt in for fresh. Linked plans always require their host callback. */
     clearHistoryOnFresh?: boolean;
+}
+
+function sourceChoice(session: Session, linked: boolean) {
+    try {
+        const choice = parseSourceOptions(session);
+        if (!choice || !linked) return choice;
+    } catch {
+        // Do not expose selector values in errors.
+    }
+    throw new BrowserFailure('browser_sources');
 }
 
 export function defaultHome(): string {
@@ -62,6 +75,11 @@ export async function login(wait: () => Promise<void>, session: Session = {}) {
     });
 }
 
+export async function listSources(id: string, session: Session = {}) {
+    target(id);
+    return withPage(session, (page) => listBrowserSources(page, id));
+}
+
 export async function inspect(
     id: string,
     session: Session = {},
@@ -77,7 +95,8 @@ export async function inspect(
             new Set(expectedSources).size !== expectedSources.length)
     )
         throw new BrowserFailure('browser_sources');
-    return withPage(session, (page) => checkBrowserNotebook(page, id, policy, expectedQuestion, expectedSources));
+    const choice = sourceChoice(session, expectedSources !== undefined);
+    return withPage(session, (page) => checkBrowserNotebook(page, id, policy, expectedQuestion, expectedSources, choice));
 }
 
 export async function recover(
@@ -106,16 +125,16 @@ export async function query(input: ConsultationRequest, session: Session = {}, a
     try {
         const request = parseRequest(input);
         const history = parseBrowserHistory(session.history);
-        const plan = request.sourcePlan;
-        if (plan && history !== 'fresh') throw new BrowserFailure('browser_fresh_chat');
+        const choice = sourceChoice(session, !!request.sourcePlan);
+        if (request.sourcePlan && history !== 'fresh') throw new BrowserFailure('browser_fresh_chat');
         const start = performance.now();
         let opened = start;
         let captured = start;
         let restored = start;
-        const result = await withPage(session, async (page) => {
+        const { result, plan } = await withPage(session, async (page) => {
             opened = performance.now();
-            const automatic = !plan && history === 'fresh' && session.clearHistoryOnFresh === true;
-            const chat = browserChat(page, request, history, plan ? allowClear : undefined,
+            const automatic = !request.sourcePlan && history === 'fresh' && session.clearHistoryOnFresh === true;
+            const chat = browserChat(page, request, history, request.sourcePlan ? allowClear : undefined,
                 automatic ? state => {
                     session.signal?.throwIfAborted();
                     historyClear = state;
@@ -123,12 +142,13 @@ export async function query(input: ConsultationRequest, session: Session = {}, a
                 (change) => {
                     session.signal?.throwIfAborted();
                     length = change;
-                });
+                }, choice);
             try {
-                return await queryBrowserChat(chat, request.timeoutSeconds * 1000, undefined, () => {
+                const result = await queryBrowserChat(chat, request.timeoutSeconds * 1000, undefined, () => {
                     session.signal?.throwIfAborted();
                     attempted = true;
                 });
+                return { result, plan: chat.resolvedPlan };
             } finally {
                 captured = performance.now();
                 restoration = await chat.restoreSources?.();
@@ -136,22 +156,20 @@ export async function query(input: ConsultationRequest, session: Session = {}, a
             }
         });
         const closed = performance.now();
-        if (plan && restoration) {
-            Object.assign(result.browser_capture, {
-                source_selection: {
-                    verified: true,
-                    selected_sha256: fingerprint(plan.selected.filter((id) => !plan.temporary.includes(id)).sort()),
-                    temporary_count: plan.temporary.length,
-                    temporary_sha256: fingerprint([...plan.temporary].sort()),
-                    restoration,
-                },
-            });
-            if (restoration === 'CHECK_REQUIRED') result.partial = true;
-        }
+        const selection = plan && restoration ? {
+            verified: true as const,
+            ...(choice ? { mode: choice.sourceMode, selected_ids: plan.selected } : {}),
+            selected_sha256: fingerprint(plan.selected.filter((id) => !plan.temporary.includes(id)).sort()),
+            temporary_count: plan.temporary.length,
+            temporary_sha256: fingerprint([...plan.temporary].sort()),
+            restoration,
+        } : undefined;
+        if (restoration === 'CHECK_REQUIRED') result.partial = true;
         const reply = {
             ...result,
             browser_capture: {
                 ...result.browser_capture,
+                ...(selection ? { source_selection: selection } : {}),
                 timing_ms: {
                     ...result.browser_capture.timing_ms,
                     open_browser: Math.round(opened - start),
@@ -180,7 +198,8 @@ export async function query(input: ConsultationRequest, session: Session = {}, a
             ...(!attempted ? { before_submit: true } : {}),
             ...(historyClear ? { history_clear: historyClear } : {}),
             ...(length ? { response_length: length } : {}),
-            ...(restoration === 'CHECK_REQUIRED' ? { check_sources: true } : {}),
+            ...(restoration === 'CHECK_REQUIRED' || (error instanceof BrowserFailure && error.category === 'browser_sources_restore')
+                ? { check_sources: true } : {}),
         };
     }
 }

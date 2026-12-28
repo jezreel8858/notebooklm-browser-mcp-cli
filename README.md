@@ -7,7 +7,9 @@
 
 **Consulte seus notebooks pelo terminal, por um assistente de IA ou pelo seu aplicativo Node.js.** O pacote usa o Playwright para abrir o Google Chrome com um perfil dedicado e devolve a resposta em Markdown, referências e diagnósticos em JSON.
 
-[Início rápido](#início-rápido) · [CLI](#cli) · [Servidor MCP](#servidor-mcp-por-stdio) · [Node.js](#biblioteca-nodejs) · [Instalação](#instalação) · [Solução de problemas](#solução-de-problemas)
+**Novidade da versão 0.1.3.** Liste as fontes na CLI ou no MCP e escolha quais usar em cada pergunta. Use `current` para manter a seleção do notebook, `selected` para escolher por ID ou nome e `all` para consultar todas. Quando muda a seleção, o adaptador tenta restaurá-la e confere o resultado em uma segunda aba.
+
+[Início rápido](#início-rápido) · [CLI](#cli) · [Seleção de fontes](#seleção-de-fontes) · [Servidor MCP](#servidor-mcp-por-stdio) · [Node.js](#biblioteca-nodejs) · [Instalação](#instalação) · [Solução de problemas](#solução-de-problemas)
 
 > [!WARNING]
 > **Por padrão, uma consulta pela CLI ou pelo MCP exclui o histórico de conversa do notebook antes do envio.**
@@ -24,22 +26,25 @@ Você precisa de **Node.js 22.18.0 ou superior**, npm, **Google Chrome** instala
 Se quiser mudar a pasta padrão, [configure o perfil do Chrome](#perfil-do-chrome) antes do login. Em um terminal interativo, instale o [pacote do npm](https://www.npmjs.com/package/notebooklm-browser-mcp-cli) e abra o Chrome.
 
 ```sh
-npm install -g --include=optional notebooklm-browser-mcp-cli@0.1.2
+npm install -g --include=optional notebooklm-browser-mcp-cli@0.1.3
 nlm-browser --version
 nlm-browser login
 ```
 
-Faça login manualmente no Chrome, abra o notebook e confira se todas as fontes estão selecionadas. Volte ao terminal e pressione **Enter** para fechar o navegador. É normal receber `not_verified` no campo `authentication`. O próximo passo confirma o acesso.
+Faça login manualmente no Chrome, abra o notebook e deixe pelo menos uma fonte marcada. Volte ao terminal e pressione **Enter** para fechar o navegador. É normal receber `not_verified` no campo `authentication`. O próximo passo confirma o acesso.
 
-### 2. Verifique o notebook
+### 2. Liste as fontes e verifique o notebook
 
-Substitua o UUID fictício pelo identificador de `https://notebook.google.com/notebook/<uuid>`. A CLI também aceita a URL completa. O diagnóstico é somente leitura e não envia perguntas.
+Substitua o UUID fictício pelo identificador de `https://notebook.google.com/notebook/<uuid>`. A CLI também aceita a URL completa. A listagem e o diagnóstico são operações de leitura e não enviam perguntas.
 
 ```sh
-nlm-browser check 11111111-2222-3333-4444-555555555555 --continue
+nlm-browser sources 11111111-2222-3333-4444-555555555555
+nlm-browser check 11111111-2222-3333-4444-555555555555 --continue --source-mode current
 ```
 
-Confirme que `status` é `ready` e `query_submitted` é `false` no JSON. Em caso de erro, consulte [Solução de problemas](#solução-de-problemas). Para usar um assistente de IA, você já pode [configurar o servidor MCP](#servidor-mcp-por-stdio).
+Na listagem, confira quais fontes têm `selected: true`. O modo `current` usa as fontes marcadas ao abrir o notebook. Para escolher outras, veja [Seleção de fontes](#seleção-de-fontes).
+
+No diagnóstico, confirme que `status` é `ready` e `query_submitted` é `false`. Em caso de erro, consulte [Solução de problemas](#solução-de-problemas). Para usar um assistente de IA, você já pode [configurar o servidor MCP](#servidor-mcp-por-stdio).
 
 ### 3. Faça a primeira pergunta
 
@@ -50,10 +55,10 @@ Escolha o exemplo do seu terminal e substitua o UUID pelo mesmo identificador us
 ```powershell
 $id = '11111111-2222-3333-4444-555555555555'
 $resposta = 'Quais são os três principais riscos do projeto? Cite as fontes.' |
-    nlm-browser query $id --continue |
+    nlm-browser query $id --continue --source-mode current |
     ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) {
-    $resposta | Format-List category, before_submit, history_clear, response_length
+    $resposta | Format-List category, before_submit, history_clear, response_length, check_sources
     throw 'Inspecione a conversa antes de repetir a consulta.'
 }
 $resposta | Format-List status, partial, answer, references
@@ -64,7 +69,7 @@ $resposta | Format-List status, partial, answer, references
 ```bash
 id='11111111-2222-3333-4444-555555555555'
 printf '%s\n' 'Quais são os três principais riscos do projeto? Cite as fontes.' |
-  nlm-browser query "$id" --continue
+  nlm-browser query "$id" --continue --source-mode current
 ```
 
 Leia a resposta em `answer` e confira as citações em `references`. Se `partial` for `true`, abra a conversa no Chrome para revisar o que foi capturado.
@@ -74,11 +79,12 @@ Leia a resposta em `answer` e confira as citações em `references`. Se `partial
 | Tarefa | CLI | Ferramenta MCP |
 | --- | --- | --- |
 | Entrar na conta | `nlm-browser login` | Login manual pela CLI |
-| Verificar o acesso | `nlm-browser check <uuid> --continue` | `notebook_check` com `history: "continue"` |
-| Perguntar sem apagar a conversa | `nlm-browser query <uuid> --continue` com a pergunta na entrada padrão | `notebook_query` com `question` e `history: "continue"` |
+| [Listar fontes](#seleção-de-fontes) | `nlm-browser sources <uuid>` | `notebook_sources` com `notebookId` |
+| Verificar a seleção atual | `nlm-browser check <uuid> --continue --source-mode current` | `notebook_check` com `history: "continue"` e `sourceMode: "current"` |
+| Perguntar com a seleção atual | `nlm-browser query <uuid> --continue --source-mode current` com a pergunta na entrada padrão | `notebook_query` com `question`, `history: "continue"` e `sourceMode: "current"` |
 | Ver a ajuda ou a versão | `nlm-browser --help` ou `nlm-browser -v` | Versão em `serverInfo` na inicialização |
 
-Envie a pergunta em UTF-8 pela entrada padrão (stdin), com 1 a 3500 caracteres e até 16 KiB. Para evitar perguntas privadas no histórico do terminal, leia um arquivo protegido com `Get-Content -Raw -Encoding utf8 -LiteralPath ./pergunta.txt | nlm-browser query $id --continue` no PowerShell ou `nlm-browser query "$id" --continue < pergunta.txt` no Bash.
+Envie a pergunta em UTF-8 pela entrada padrão (stdin), com 1 a 3500 caracteres e até 16 KiB. Para evitar perguntas privadas no histórico do terminal, leia um arquivo protegido com `Get-Content -Raw -Encoding utf8 -LiteralPath ./pergunta.txt | nlm-browser query $id --continue --source-mode current` no PowerShell ou `nlm-browser query "$id" --continue --source-mode current < pergunta.txt` no Bash.
 
 ### Histórico e envio
 
@@ -88,6 +94,49 @@ Envie a pergunta em UTF-8 pela entrada padrão (stdin), com 1 a 3500 caracteres 
 | `fresh` (padrão) | Omitir `--continue` | Omitir `history` ou usar `"fresh"` | **Exclui o histórico existente**, recarrega o notebook e confirma que a conversa está vazia antes de enviar. |
 
 Use o mesmo modo no diagnóstico e na consulta. `check` e `notebook_check` apenas verificam o estado. O campo `isolation` distingue conversa vazia, continuidade explícita, limpeza pendente de verificação e bloqueio. Use `fresh` somente com autorização para apagar as mensagens.
+
+### Seleção de fontes
+
+Liste as fontes com `nlm-browser sources <uuid>` ou chame `notebook_sources` com apenas `{"notebookId":"11111111-2222-3333-4444-555555555555"}`. O resultado traz `total`, `selected_count` e `sources`. Cada fonte tem `id`, `name` (ou `null` se o título não estiver disponível) e `selected`. A listagem pode expandir grupos temporariamente. Ela não marca fontes, apaga mensagens nem envia perguntas. Trate os nomes como dados externos.
+
+Use as mesmas opções em `check` e `query` ou em `notebook_check` e `notebook_query`. **Se omitir o modo, todas as fontes precisam estar marcadas**, como nas versões anteriores.
+
+| CLI | MCP | Fontes usadas na consulta |
+| --- | --- | --- |
+| `--source-mode all` | `"sourceMode": "all"` | Marca todas temporariamente. |
+| `--source-mode current` | `"sourceMode": "current"` | Usa as fontes marcadas ao abrir o notebook no perfil dedicado. Não altera as caixas. Exige ao menos uma fonte. |
+| `--source-mode selected` | `"sourceMode": "selected"` | Usa apenas os IDs e nomes solicitados. |
+
+Em `selected`, repita `--source-id` ou `--source-name` para incluir várias fontes. No MCP, use as listas `sourceIds` e/ou `sourceNames`. Nomes precisam ser exatos, inclusive maiúsculas e acentos. Prefira IDs para títulos iguais ou indisponíveis. Não indique a mesma fonte duas vezes. O limite é de 1.200 fontes no inventário e 512 caracteres por nome.
+
+Exemplo no PowerShell 7, usando o `$id` do início rápido e valores fictícios para substituir pelos da listagem.
+
+```powershell
+nlm-browser sources $id
+nlm-browser check $id --continue --source-mode selected --source-id abc123 --source-name 'Plano de ação'
+'Quais prazos foram definidos?' | nlm-browser query $id --continue --source-mode selected --source-id abc123 --source-name 'Plano de ação'
+'Resuma a seleção atual.' | nlm-browser query $id --continue --source-mode current
+'Compare todos os documentos.' | nlm-browser query $id --continue --source-mode all
+```
+
+Argumentos equivalentes para a primeira pergunta em `notebook_query`.
+
+```json
+{
+  "notebookId": "11111111-2222-3333-4444-555555555555",
+  "history": "continue",
+  "sourceMode": "selected",
+  "sourceIds": ["abc123"],
+  "sourceNames": ["Plano de ação"],
+  "question": "Quais prazos foram definidos?"
+}
+```
+
+Com modo explícito, o diagnóstico mostra a quantidade de fontes marcadas em `observation.selected_sources` e os IDs previstos em `observation.source_request.requested_ids`, sem aplicar mudanças. A consulta resolve os seletores novamente, verifica os IDs antes de enviar e tenta restaurar a seleção original ao terminar, inclusive após falha. Evite mudar as fontes durante uma operação.
+
+Em `browser_capture.source_selection`, confira `mode`, `selected_ids` e `restoration`. O estado `UNCHANGED` indica que a consulta não precisou mudar as caixas. Quando a seleção muda, o adaptador mantém a aba original aberta e confere o inventário e a seleção em uma segunda aba do mesmo perfil antes de informar `RESTORED`. Essa leitura pode levar alguns segundos e não envia outra pergunta. Se a confirmação falhar, uma resposta já obtida vem com `partial: true` e `CHECK_REQUIRED`. Em caso de erro, procure `check_sources: true`. Confira as caixas com a listagem ou na interface antes de prosseguir.
+
+**A seleção não muda a política de histórico.** Em `continue`, mensagens anteriores ainda podem conter informações de outras fontes. Em `fresh`, a exclusão do histórico pode ocorrer mesmo se uma falha posterior impedir o envio. Confira `history_clear` antes de repetir. Web e Drive têm controles independentes.
 
 ### Opções de consulta
 
@@ -102,7 +151,7 @@ Por exemplo, no PowerShell, para permitir pesquisa na Web e salvar a preferênci
 
 ```powershell
 'Quais prazos as fontes mencionam?' |
-    nlm-browser query $id --continue --web-search --response-length longer
+    nlm-browser query $id --continue --source-mode current --web-search --response-length longer
 ```
 
 <details>
@@ -149,7 +198,7 @@ No [GitHub Copilot no IntelliJ IDEA](https://docs.github.com/en/copilot/how-tos/
   "servers": {
     "notebooklm-browser": {
       "command": "npx",
-      "args": ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.2", "nlm-browser-mcp"],
+      "args": ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.3", "nlm-browser-mcp"],
       "env": {
         "NOTEBOOKLM_BROWSER_IDS": "11111111-2222-3333-4444-555555555555"
       }
@@ -171,7 +220,7 @@ Use a [configuração de servidores do VS Code](https://code.visualstudio.com/do
     "notebooklm-browser": {
       "type": "stdio",
       "command": "npx",
-      "args": ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.2", "nlm-browser-mcp"],
+      "args": ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.3", "nlm-browser-mcp"],
       "env": {
         "NOTEBOOKLM_BROWSER_IDS": "11111111-2222-3333-4444-555555555555"
       }
@@ -190,7 +239,7 @@ No [Codex](https://developers.openai.com/codex/mcp/), use o arquivo de usuário 
 ```toml
 [mcp_servers.notebooklm-browser]
 command = "npx"
-args = ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.2", "nlm-browser-mcp"]
+args = ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.3", "nlm-browser-mcp"]
 startup_timeout_sec = 60
 tool_timeout_sec = 720
 
@@ -210,7 +259,7 @@ No [Claude Desktop](https://support.claude.com/en/articles/10949351-getting-star
   "mcpServers": {
     "notebooklm-browser": {
       "command": "npx",
-      "args": ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.2", "nlm-browser-mcp"],
+      "args": ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.3", "nlm-browser-mcp"],
       "env": {
         "NOTEBOOKLM_BROWSER_IDS": "11111111-2222-3333-4444-555555555555"
       }
@@ -225,7 +274,7 @@ No [Claude Desktop](https://support.claude.com/en/articles/10949351-getting-star
 <summary>Windows, Linux e alternativas ao npx</summary>
 
 - **Linux** — confira se o `PATH` do cliente inclui Node.js e `npx`. É possível informar o caminho absoluto retornado por `command -v npx`.
-- **Windows** — se o cliente exigir um interpretador para `npx.cmd`, use `"command": "cmd.exe"` e `"args": ["/d", "/c", "npx.cmd", "--yes", "--package=notebooklm-browser-mcp-cli@0.1.2", "nlm-browser-mcp"]`. Mantenha os argumentos fixos e sob controle do operador.
+- **Windows** — se o cliente exigir um interpretador para `npx.cmd`, use `"command": "cmd.exe"` e `"args": ["/d", "/c", "npx.cmd", "--yes", "--package=notebooklm-browser-mcp-cli@0.1.3", "nlm-browser-mcp"]`. Mantenha os argumentos fixos e sob controle do operador.
 - **Instalação global** — use `"command": "nlm-browser-mcp"` com `"args": []` se o executável estiver no `PATH` do cliente. No Windows, aplique a mesma adaptação para `nlm-browser-mcp.cmd` se necessário.
 - **Instalação local com versão fixada** — use `"command": "node"` e `"args": ["C:/projetos/consulta/node_modules/notebooklm-browser-mcp-cli/dist/mcp.js"]`. No Linux, ajuste o caminho absoluto, por exemplo `/opt/consulta/node_modules/notebooklm-browser-mcp-cli/dist/mcp.js`. Essa opção evita downloads durante a inicialização.
 
@@ -233,12 +282,21 @@ No [Claude Desktop](https://support.claude.com/en/articles/10949351-getting-star
 
 ### Primeira chamada MCP
 
-Confirme que o cliente lista `notebook_check` e `notebook_query`. Use somente o UUID no campo `notebookId`. Comece com `notebook_check`, que é somente leitura (`readOnlyHint=true`).
+Confirme que o cliente lista `notebook_sources`, `notebook_check` e `notebook_query`. Use somente o UUID no campo `notebookId`. Comece com `notebook_sources` para conferir a lista em `structuredContent.sources`.
+
+```json
+{
+  "notebookId": "11111111-2222-3333-4444-555555555555"
+}
+```
+
+Use `notebook_check` para verificar a seleção atual. Tanto a listagem quanto o diagnóstico são somente leitura (`readOnlyHint=true`).
 
 ```json
 {
   "notebookId": "11111111-2222-3333-4444-555555555555",
-  "history": "continue"
+  "history": "continue",
+  "sourceMode": "current"
 }
 ```
 
@@ -248,18 +306,19 @@ Quando o resultado indicar `ready`, envie os argumentos abaixo a `notebook_query
 {
   "notebookId": "11111111-2222-3333-4444-555555555555",
   "history": "continue",
+  "sourceMode": "current",
   "question": "Quais são os três principais riscos do projeto? Cite as fontes.",
   "timeoutSeconds": 300
 }
 ```
 
-Leia `structuredContent.answer` no resultado de sucesso. As [opções de consulta](#opções-de-consulta) também permitem ajustar `responseLength`, `webSearch` e `googleDrive`. Nenhuma ferramenta aceita credenciais ou caminhos de perfil.
+Leia `structuredContent.answer` e confira `structuredContent.browser_capture.source_selection`. Veja [Seleção de fontes](#seleção-de-fontes) para usar `selected` ou `all`. As [opções de consulta](#opções-de-consulta) também permitem ajustar `responseLength`, `webSearch` e `googleDrive`. Nenhuma ferramenta aceita credenciais ou caminhos de perfil.
 
 Faça uma operação por vez. Reserve no cliente tempo suficiente para a consulta e para abrir e fechar o Chrome. Se o tempo se esgotar, inspecione a conversa antes de repetir.
 
 ## Biblioteca Node.js
 
-A versão do contrato é `apiVersion = 1`. A biblioteca expõe `login`, `check`, `inspect`, `query`, `recover` e `BrowserFailure`. Cabe ao aplicativo validar os notebooks permitidos e proteger seu diário de operações. A biblioteca não lê o banco de dados nem o arquivo de ambiente do aplicativo.
+A versão do contrato é `apiVersion = 1`. A biblioteca expõe `login`, `listSources`, `check`, `inspect`, `query`, `recover` e `BrowserFailure`. Cabe ao aplicativo validar os notebooks permitidos e proteger seu diário de operações. A biblioteca não lê o banco de dados nem o arquivo de ambiente do aplicativo.
 
 **ESM** — salve em `consulta.mjs` após a [instalação local](#instalação-local). O exemplo envia uma pergunta com o perfil já autenticado e preserva o histórico.
 
@@ -272,7 +331,7 @@ const result = await query(
     question: 'Quais regras as fontes descrevem?',
     timeoutSeconds: 300
   },
-  { history: 'continue', headless: true }
+  { history: 'continue', sourceMode: 'current', headless: true }
 );
 
 if (result.status === 'success') {
@@ -291,10 +350,12 @@ import { query, type ConsultationRequest, type Session } from 'notebooklm-browse
 
 export async function consultar(notebookId: string, question: string, signal: AbortSignal) {
   const request: ConsultationRequest = { notebookId, question, timeoutSeconds: 300 };
-  const session: Session = { history: 'continue', headless: true, signal };
+  const session: Session = { history: 'continue', sourceMode: 'current', headless: true, signal };
   return query(request, session);
 }
 ```
+
+Use `await listSources(notebookId, session)` para obter a lista de fontes. Passe `sourceMode`, `sourceIds` e `sourceNames` no argumento de sessão de `check`, `inspect` e `query`. Essas opções são incompatíveis com o inventário externo de `check` e `inspect` e com o plano explícito `sourcePlan` de `query`.
 
 Em chamadas diretas sem plano de fontes, a limpeza automática em `fresh` fica desativada por padrão. A opção `clearHistoryOnFresh: true` na sessão autoriza a exclusão e é ignorada em `continue` e com plano de fontes. Planos exigem `fresh`. Só o aplicativo que administra a preparação pode anexar o plano e uma função local de autorização, reavaliada imediatamente antes da ação destrutiva. A recuperação com `recover` exige confirmação do operador e produz uma resposta parcial.
 
@@ -307,8 +368,8 @@ O [início rápido](#início-rápido) instala os dois executáveis globalmente. 
 Como o pacote oferece dois executáveis, informe ao `npx` tanto o pacote quanto o comando desejado. O primeiro exemplo exibe a ajuda. O segundo inicia um servidor que aguarda um cliente por stdio e exige [configuração dos UUIDs permitidos](#servidor-mcp-por-stdio) para acessar notebooks.
 
 ```sh
-npx --yes --package=notebooklm-browser-mcp-cli@0.1.2 nlm-browser --help
-npx --yes --package=notebooklm-browser-mcp-cli@0.1.2 nlm-browser-mcp
+npx --yes --package=notebooklm-browser-mcp-cli@0.1.3 nlm-browser --help
+npx --yes --package=notebooklm-browser-mcp-cli@0.1.3 nlm-browser-mcp
 ```
 
 ### Instalação local
@@ -316,7 +377,7 @@ npx --yes --package=notebooklm-browser-mcp-cli@0.1.2 nlm-browser-mcp
 Na raiz do projeto Node.js, instale a versão exata e confira o executável local.
 
 ```sh
-npm install --save-exact --include=optional --ignore-scripts notebooklm-browser-mcp-cli@0.1.2
+npm install --save-exact --include=optional --ignore-scripts notebooklm-browser-mcp-cli@0.1.3
 npm exec --offline -- nlm-browser -v
 ```
 
@@ -324,7 +385,7 @@ Guarde o lockfile e use `npm ci --include=optional --ignore-scripts` para reprod
 
 ### Atualização e remoção
 
-Confira a versão disponível com `npm view notebooklm-browser-mcp-cli version`. Para atualizar, repita o comando de instalação com a versão aprovada e atualize também os argumentos do `npx` no cliente MCP.
+Confira a versão disponível com `npm view notebooklm-browser-mcp-cli version`. Para atualizar, repita o comando de instalação com a versão aprovada e atualize também os argumentos do `npx` no cliente MCP. Reinicie o servidor e confira se o cliente lista `notebook_sources`.
 
 Para remover a instalação global, use `npm uninstall -g notebooklm-browser-mcp-cli`. Para remover a dependência local, execute `npm uninstall notebooklm-browser-mcp-cli` na raiz do projeto. Remova também a configuração do servidor no cliente. O perfil do Chrome é mantido separadamente e pode conter uma sessão ativa.
 
@@ -392,7 +453,12 @@ Saia do Chrome pelo menu antes de continuar. Respeite recusas de acesso, desafio
 | `browser_auth` | Confira o acesso no Chrome com o perfil dedicado, saia do navegador e rode `check` novamente. |
 | `notebook_not_allowed` | Confira o UUID e a lista `NOTEBOOKLM_BROWSER_IDS` no cliente MCP. Reinicie o servidor após alterar o ambiente. |
 | `browser_busy` | Aguarde o fim da operação anterior. Verifique se o Chrome dedicado está fechado. |
-| `browser_sources` | Verifique se o notebook autorizado tem fontes e se todas estão selecionadas. |
+| `browser_sources` | Sem modo, confira se todas as fontes estão marcadas. Com modo ou listagem, confirme se a interface mostra as fontes e o total. Um inventário incompleto ou instável bloqueia a operação. |
+| `browser_source_not_found`, `browser_source_ambiguous`, `browser_source_duplicate` | Liste as fontes e use cada ID uma única vez. |
+| `browser_sources_empty` | Adicione fontes ao notebook ou escolha um conjunto não vazio. |
+| `browser_sources_disabled` | Aguarde até que as caixas necessárias para aplicar a seleção estejam habilitadas. |
+| `browser_sources_changed`, `browser_sources_ids`, `browser_sources_restore` | Verifique o histórico, os grupos e a seleção no Chrome antes de uma nova consulta. |
+| `CHECK_REQUIRED` ou `check_sources: true` | Confira a seleção com `nlm-browser sources <uuid>` ou `notebook_sources`. Ajuste as caixas no Chrome, se necessário. Evite reenviar a pergunta para corrigir a seleção. |
 | `browser_history_unstable` | Aguarde a conversa terminar de carregar e confirme o histórico na interface. |
 | `browser_external_sources` | Confira os interruptores da Web e do Drive. Um controle ausente ou ambíguo bloqueia o envio. |
 | `browser_response_length` | Verifique na interface se o tamanho foi salvo e confira `history_clear` antes de tentar novamente. |
@@ -411,6 +477,8 @@ npm run test:package
 ```
 
 Para testar a interface com HTML sintético e Chrome local, execute `npm run test:dom`. A variável `SMOKE_CHROMIUM` aceita o caminho de um Chromium de testes sem alterar o navegador das consultas. Consulte os roteiros para [tamanho da resposta](https://github.com/jezreel8858/notebooklm-browser-mcp-cli/blob/main/docs/h16-tamanho-resposta.md) (`npm run test:h16`) e [Web e Drive](https://github.com/jezreel8858/notebooklm-browser-mcp-cli/blob/main/docs/h17-apps.md) (`npm run test:h17`).
+
+Após o build, `node --test test/sources.smoke.mjs` verifica listagem, diagnóstico, consultas e restauração na CLI e no MCP com um notebook simulado em Chrome offline.
 
 ### Desempenho
 

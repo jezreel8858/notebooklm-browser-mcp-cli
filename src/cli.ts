@@ -6,7 +6,9 @@ import { InvalidInput, run } from './command.ts';
 import { version } from './version.ts';
 
 const usage =
-    'nlm-browser login | check <uuid-ou-url> [--continue] | query <uuid-ou-url> [--continue] [--timeout 30..600] [--response-length default|longer|shorter] [--web-search] [--google-drive] < pergunta.txt' +
+    'nlm-browser login | sources <uuid-ou-url> | check <uuid-ou-url> [--continue] [fontes] | query <uuid-ou-url> [--continue] [fontes] [--timeout 30..600] [--response-length default|longer|shorter] [--web-search] [--google-drive] < pergunta.txt' +
+    '\nsources lista ID, nome e seleção. Fontes: --source-mode all|current|selected. Para selected repita --source-id ID ou --source-name "Nome exato".' +
+    '\nSem modo, todas devem estar marcadas. all marca todas, current mantém a seleção. query tenta restaurar a seleção original.' +
     '\nnlm-browser --version | -v' +
     '\nWeb e Google Drive ficam desligados por padrão em cada consulta. Use uma ou ambas as opções para ativar.' +
     '\n--response-length salva o tamanho no notebook (Padrão, Mais longa ou Mais curta). Sem a opção, mantém o atual.' +
@@ -46,12 +48,20 @@ async function main() {
         console.log(JSON.stringify({ status: 'closed', authentication: 'not_verified' }));
         return;
     }
-    if (!id || (cmd !== 'check' && cmd !== 'query')) throw new InvalidInput();
+    if (!id || (cmd !== 'check' && cmd !== 'query' && cmd !== 'sources')) throw new InvalidInput();
     const input: Record<string, unknown> = { notebookId: id };
     while (args.length) {
         const flag = args.shift();
+        if (cmd === 'sources') throw new InvalidInput();
         if (flag === '--continue' && input.history === undefined) input.history = 'continue';
-        else if (cmd === 'query' && flag === '--web-search' && input.webSearch === undefined) input.webSearch = true;
+        else if (flag === '--source-mode' && input.sourceMode === undefined && args.length) input.sourceMode = args.shift();
+        else if (flag === '--source-id' || flag === '--source-name') {
+            const key = flag === '--source-id' ? 'sourceIds' : 'sourceNames';
+            const value = args.shift();
+            if (!value || value.startsWith('--')) throw new InvalidInput();
+            const values = (input[key] ??= []) as string[];
+            values.push(value);
+        } else if (cmd === 'query' && flag === '--web-search' && input.webSearch === undefined) input.webSearch = true;
         else if (cmd === 'query' && flag === '--google-drive' && input.googleDrive === undefined) input.googleDrive = true;
         else if (cmd === 'query' && flag === '--response-length' && input.responseLength === undefined) {
             const length = args.shift();

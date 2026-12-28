@@ -28,6 +28,13 @@ export type BrowserFailureCode =
     | 'browser_sources_master'
     | 'browser_sources_composer'
     | 'browser_sources_total'
+    | 'browser_source_not_found'
+    | 'browser_source_ambiguous'
+    | 'browser_source_duplicate'
+    | 'browser_sources_empty'
+    | 'browser_sources_disabled'
+    | 'browser_sources_changed'
+    | 'browser_sources_restore'
     | 'browser_ui'
     | 'browser_timeout'
     | 'browser_limit';
