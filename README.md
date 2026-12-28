@@ -24,7 +24,7 @@ Você precisa de **Node.js 22.18.0 ou superior**, npm, **Google Chrome** instala
 Se quiser mudar a pasta padrão, [configure o perfil do Chrome](#perfil-do-chrome) antes do login. Em um terminal interativo, instale o [pacote do npm](https://www.npmjs.com/package/notebooklm-browser-mcp-cli) e abra o Chrome.
 
 ```sh
-npm install -g --include=optional notebooklm-browser-mcp-cli@0.1.1
+npm install -g --include=optional notebooklm-browser-mcp-cli@0.1.2
 nlm-browser --version
 nlm-browser login
 ```
@@ -149,7 +149,7 @@ No [GitHub Copilot no IntelliJ IDEA](https://docs.github.com/en/copilot/how-tos/
   "servers": {
     "notebooklm-browser": {
       "command": "npx",
-      "args": ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.1", "nlm-browser-mcp"],
+      "args": ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.2", "nlm-browser-mcp"],
       "env": {
         "NOTEBOOKLM_BROWSER_IDS": "11111111-2222-3333-4444-555555555555"
       }
@@ -171,7 +171,7 @@ Use a [configuração de servidores do VS Code](https://code.visualstudio.com/do
     "notebooklm-browser": {
       "type": "stdio",
       "command": "npx",
-      "args": ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.1", "nlm-browser-mcp"],
+      "args": ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.2", "nlm-browser-mcp"],
       "env": {
         "NOTEBOOKLM_BROWSER_IDS": "11111111-2222-3333-4444-555555555555"
       }
@@ -190,7 +190,7 @@ No [Codex](https://developers.openai.com/codex/mcp/), use o arquivo de usuário 
 ```toml
 [mcp_servers.notebooklm-browser]
 command = "npx"
-args = ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.1", "nlm-browser-mcp"]
+args = ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.2", "nlm-browser-mcp"]
 startup_timeout_sec = 60
 tool_timeout_sec = 720
 
@@ -210,7 +210,7 @@ No [Claude Desktop](https://support.claude.com/en/articles/10949351-getting-star
   "mcpServers": {
     "notebooklm-browser": {
       "command": "npx",
-      "args": ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.1", "nlm-browser-mcp"],
+      "args": ["--yes", "--package=notebooklm-browser-mcp-cli@0.1.2", "nlm-browser-mcp"],
       "env": {
         "NOTEBOOKLM_BROWSER_IDS": "11111111-2222-3333-4444-555555555555"
       }
@@ -225,7 +225,7 @@ No [Claude Desktop](https://support.claude.com/en/articles/10949351-getting-star
 <summary>Windows, Linux e alternativas ao npx</summary>
 
 - **Linux** — confira se o `PATH` do cliente inclui Node.js e `npx`. É possível informar o caminho absoluto retornado por `command -v npx`.
-- **Windows** — se o cliente exigir um interpretador para `npx.cmd`, use `"command": "cmd.exe"` e `"args": ["/d", "/c", "npx.cmd", "--yes", "--package=notebooklm-browser-mcp-cli@0.1.1", "nlm-browser-mcp"]`. Mantenha os argumentos fixos e sob controle do operador.
+- **Windows** — se o cliente exigir um interpretador para `npx.cmd`, use `"command": "cmd.exe"` e `"args": ["/d", "/c", "npx.cmd", "--yes", "--package=notebooklm-browser-mcp-cli@0.1.2", "nlm-browser-mcp"]`. Mantenha os argumentos fixos e sob controle do operador.
 - **Instalação global** — use `"command": "nlm-browser-mcp"` com `"args": []` se o executável estiver no `PATH` do cliente. No Windows, aplique a mesma adaptação para `nlm-browser-mcp.cmd` se necessário.
 - **Instalação local com versão fixada** — use `"command": "node"` e `"args": ["C:/projetos/consulta/node_modules/notebooklm-browser-mcp-cli/dist/mcp.js"]`. No Linux, ajuste o caminho absoluto, por exemplo `/opt/consulta/node_modules/notebooklm-browser-mcp-cli/dist/mcp.js`. Essa opção evita downloads durante a inicialização.
 
@@ -307,8 +307,8 @@ O [início rápido](#início-rápido) instala os dois executáveis globalmente. 
 Como o pacote oferece dois executáveis, informe ao `npx` tanto o pacote quanto o comando desejado. O primeiro exemplo exibe a ajuda. O segundo inicia um servidor que aguarda um cliente por stdio e exige [configuração dos UUIDs permitidos](#servidor-mcp-por-stdio) para acessar notebooks.
 
 ```sh
-npx --yes --package=notebooklm-browser-mcp-cli@0.1.1 nlm-browser --help
-npx --yes --package=notebooklm-browser-mcp-cli@0.1.1 nlm-browser-mcp
+npx --yes --package=notebooklm-browser-mcp-cli@0.1.2 nlm-browser --help
+npx --yes --package=notebooklm-browser-mcp-cli@0.1.2 nlm-browser-mcp
 ```
 
 ### Instalação local
@@ -316,7 +316,7 @@ npx --yes --package=notebooklm-browser-mcp-cli@0.1.1 nlm-browser-mcp
 Na raiz do projeto Node.js, instale a versão exata e confira o executável local.
 
 ```sh
-npm install --save-exact --include=optional --ignore-scripts notebooklm-browser-mcp-cli@0.1.1
+npm install --save-exact --include=optional --ignore-scripts notebooklm-browser-mcp-cli@0.1.2
 npm exec --offline -- nlm-browser -v
 ```
 
